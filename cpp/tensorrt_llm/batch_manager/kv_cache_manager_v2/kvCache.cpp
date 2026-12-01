@@ -123,6 +123,7 @@ KvCache::KvCache(KvCacheManager& manager, ReuseScope reuseScope, std::optional<L
 
     TLLM_CHECK_WITH_INFO(!(manager.textOnly() && textOnly == std::optional<bool>{false}),
         "text_only=false is not allowed when the manager is configured text_only=true");
+    mSparseImagePhase = manager.config().sparseLocalPrefill;
     mTextOnly = textOnly.value_or(manager.textOnly());
 
     if (reuseMatch.has_value())
@@ -1736,7 +1737,7 @@ bool KvCache::resize(std::optional<int> capacity, std::optional<int> historyLeng
     // Blocks above the watermark are in flight: their data lives only in sparse cache cells,
     // so the gap cannot exceed what the reservation can pin. The host-side counterpart of
     // the resolve kernel's in-flight overflow report.
-    if (newCap != newHist)
+    if (newCap != newHist && !mSparseImagePhase)
     {
         auto const bound = maxInputLength();
         TLLM_CHECK_WITH_INFO(!bound.has_value() || newCap - newHist <= *bound,
@@ -2628,6 +2629,10 @@ void KvCache::_commitBlock(int ord, bool isLast, bool commitSsm, bool moveSsm, b
             {
                 LifeCycleId lc = reuseTasks[ri].lifeCycle;
                 sb.pages[kDefaultBeamIndex][lc] = std::move(locks[ri]);
+                if (mBatch != nullptr)
+                {
+                    mBatch->_invalidateSparseBlock(*mBatchRow, lc, BlockOrdinal{ord});
+                }
             }
         }
         // Don't clear SSM storage on rebase — the existing block may have a valid snapshot.
@@ -2733,6 +2738,23 @@ void KvCache::_commit(TokenSpan tokens, bool isEnd, bool ssmFromPending)
     }
     if (mCommitState == CommitState::USER_STOP)
         throw LogicError("Cannot commit tokens after stop_committing()");
+    // Tokens past the publication limit are kept out of the tree, and reaching the limit ends
+    // committing the way the end of a prompt does. History is left to the caller from there.
+    bool reachedPublicationLimit = false;
+    if (mPublicationLimit.has_value())
+    {
+        int const room = std::max(0, *mPublicationLimit - static_cast<int>(mCommittedTokens.size()));
+        if (tokens.size() >= room)
+        {
+            reachedPublicationLimit = true;
+            tokens = TokenSpan{tokens.data(), room};
+            if (tokens.size() == 0)
+            {
+                stopCommitting();
+                return;
+            }
+        }
+    }
 
     TLLM_CHECK_DEBUG_WITH_INFO(
         !mTextOnly || std::none_of(tokens.begin(), tokens.end(), [](TokenIdExt const& t) { return t.isDigest(); }),
@@ -2797,9 +2819,23 @@ void KvCache::_commit(TokenSpan tokens, bool isEnd, bool ssmFromPending)
         }
     }
 
-    if (isEnd && mCommitState != CommitState::USER_STOP)
+    if ((isEnd || reachedPublicationLimit) && mCommitState != CommitState::USER_STOP)
         stopCommitting();
 }
+
+void KvCache::setPublicationLimit(int numTokens)
+{
+    TLLM_CHECK_WITH_INFO(numTokens >= 0, "The publication limit must be nonnegative, got %d", numTokens);
+    if (mPublicationLimit.has_value() && *mPublicationLimit != numTokens)
+    {
+        throw LogicError("The publication limit of a KvCache is set once");
+    }
+    mPublicationLimit = numTokens;
+}
+
+// ---------------------------------------------------------------------------
+// Sparse mirror backing
+// ---------------------------------------------------------------------------
 
 void KvCache::stopCommitting()
 {

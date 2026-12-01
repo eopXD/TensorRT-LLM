@@ -793,6 +793,9 @@ def test_m3_offload_matches_resident_across_partial_blocks_eviction_and_reseatin
                 with torch.cuda.stream(stream):
                     decode()
                 torch.cuda.current_stream().wait_stream(stream)
+                # Warmup consumed this forward's miss lists. Replay needs fresh counters
+                # even though the same requests keep their resident KV and write positions.
+                manager.prepare_resources(scheduled)
                 captured = torch.cuda.CUDAGraph()
                 with torch.cuda.graph(captured):
                     decode()

@@ -721,6 +721,18 @@ __device__ inline void copyChunk(char* dst, char const* src, uint32_t bytes, uin
     }
 }
 
+//! Page offset from a buffer's base. Contiguous leases are buffer-major; shared pages are page-major.
+template <typename Index>
+__device__ inline Index sparsePageOffset(SparseArenaView const& arena, SparseLeaseIndex lease, int page, Index stride)
+{
+    if (arena.pageTable)
+    {
+        auto const physical = arena.pageTable[static_cast<ptrdiff_t>(lease.value()) * arena.pagesPerLease + page];
+        return static_cast<Index>(physical) * stride;
+    }
+    return static_cast<Index>(lease.value()) * stride + page;
+}
+
 //! One pool's work, with a vector width fixed at compile time.
 //!
 //! Split from the kernel so the width is switched on once per block: one launch covers
@@ -767,14 +779,11 @@ __device__ void copySparseUnitsImpl(
         auto const hostPage
             = static_cast<uint64_t>(desc.pageTable[static_cast<ptrdiff_t>(row) * desc.pageTableStride + block]);
 
-        // The cold side is reached by ordinal through the page table, the hot side by
-        // arithmetic from the lease: the arena hands out a contiguous run, so there is no
-        // page to look up, and the buffer's own slot in the pool is already in deviceBase.
-        // Direction only chooses which of the two is read.
+        // The host page table follows token ordinals. deviceBase already includes the buffer offset.
         auto* cold = reinterpret_cast<char*>(
             desc.hostBase + hostPage * desc.hostPageStride + static_cast<uint64_t>(srcUnit) * desc.layout.unitStride);
-        auto const cell = static_cast<uint64_t>(lease.value()) * desc.cellsPerLease
-            + static_cast<uint64_t>(slot / args.unitsPerPage);
+        auto const page = slot / args.unitsPerPage;
+        auto const cell = sparsePageOffset(args.arena, lease, page, static_cast<uint64_t>(desc.payloadStride));
         auto* hot = reinterpret_cast<char*>(
             desc.deviceBase + cell * desc.cellBytes + static_cast<uint64_t>(dstUnit) * desc.layout.unitStride);
         bool const fetching = args.direction == SparseCopyDirection::kFetch;
@@ -894,8 +903,10 @@ __global__ __launch_bounds__(kThreads) void sparseOutIndexKernel(SparseOutIndexA
             continue;
         }
 
-        int32_t const cell = lease.value() * args.cellsPerLease
-            + args.arena.bufferSlotInPool[buffer] * args.cellsPerBuffer + slot / args.unitsPerPage;
+        int32_t const page = slot / args.unitsPerPage;
+        int32_t const bufferStride = args.arena.pageTable ? 1 : args.cellsPerBuffer;
+        int32_t const cell = sparsePageOffset(args.arena, lease, page, args.payloadStride)
+            + args.arena.bufferSlotInPool[buffer] * bufferStride;
         out[i] = cell * args.unitsPerPage + slot % args.unitsPerPage;
     }
 }
@@ -1036,6 +1047,20 @@ __global__ __launch_bounds__(kThreads) void sparseHistoryAdvanceKernel(SparseHis
     args.historyTokens[row] = advanced;
 }
 
+__global__ void sparseInvalidateUnitsKernel(SparseArenaView arena, SparseLeaseIndex lease, int first, int count)
+{
+    int const i = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+    if (i < arena.numEntries())
+    {
+        auto* words = leaseMetadata(arena, lease);
+        int const ordinal = SparseEntry::ordinal(words[i]);
+        if (ordinal >= first && ordinal - first < count)
+        {
+            words[i] = SparseEntry::kFreeWord;
+        }
+    }
+}
+
 //! One thread per row.
 __global__ __launch_bounds__(kThreads) void sparseHistoryPublishKernel(SparseHistoryPublishArgs args)
 {
@@ -1063,6 +1088,14 @@ void checkWorkList(SparseWorkList const& work, char const* api, bool allowFixed 
         std::string(api) + ": the work list's capacity and list count must be positive");
 }
 
+void launchSparseInvalidateUnits(SparseArenaView arena, SparseLeaseIndex lease, int first, int count, CUstream stream)
+{
+    dim3 const grid((arena.numEntries() - 1) / kThreads + 1);
+    sparseInvalidateUnitsKernel<<<grid, kThreads, 0, reinterpret_cast<cudaStream_t>(stream)>>>(
+        arena, lease, first, count);
+    TLLM_CUDA_CHECK(cudaGetLastError());
+}
+
 void launchSparseOutIndices(SparseOutIndexArgs const& args, CUstream stream)
 {
     TLLM_CHECK_WITH_INFO(args.numRows > 0 && args.numBuffers > 0 && args.selectionWidth > 0,
@@ -1070,7 +1103,7 @@ void launchSparseOutIndices(SparseOutIndexArgs const& args, CUstream stream)
     TLLM_CHECK_WITH_INFO(args.leases != nullptr && args.outSlot != nullptr && args.out != nullptr,
         "launchSparseOutIndices: every device array must be provided");
     TLLM_CHECK_WITH_INFO(
-        args.cellsPerBuffer > 0 && args.cellsPerLease > 0 && args.unitsPerPage > 0 && args.bufferBase >= 0,
+        args.cellsPerBuffer > 0 && args.payloadStride > 0 && args.unitsPerPage > 0 && args.bufferBase >= 0,
         "launchSparseOutIndices: the cell geometry must be positive");
     TLLM_CHECK_WITH_INFO(args.outBase >= 0 && args.outBase + args.numBuffers <= args.outBuffers,
         "launchSparseOutIndices: this call's buffers must fit the output row");

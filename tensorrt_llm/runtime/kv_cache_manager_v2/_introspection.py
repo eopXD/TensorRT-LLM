@@ -298,12 +298,7 @@ def locality_domain_free_slots(manager: Any) -> list[int]:
 
 
 def sparse_cache_base_cell(kv_cache: Any, lc_id: int, pool: int = 0) -> int | None:
-    """First cell of this request's lease in one pool's arena region, or None if it holds none.
-
-    Identifies the lease the way the page list used to identify the reservation, now that a
-    lease is one contiguous run of cells rather than scattered slots. Per pool, because the
-    arena mirrors the hot pool group: buffers of different sizes sit in regions of their own.
-    """
+    """Return the first cell of a contiguous lease, or None for a shared page list or an unseated cache."""
     cell = _cpp().sparse_cache_base_cell(kv_cache, lc_id, pool)
     return None if cell is None else int(cell)
 

@@ -693,6 +693,22 @@ public:
 
     std::optional<RequestIdType> id; // opaque identifier (mirrors Python's id field)
 
+    [[nodiscard]] bool inSparseImagePhase() const noexcept
+    {
+        return mSparseImagePhase;
+    }
+
+    [[nodiscard]] std::optional<int> publicationLimit() const noexcept
+    {
+        return mPublicationLimit;
+    }
+
+    //! Set the publication limit, once. commit() publishes no token past it and stops
+    //! committing when it is reached, while the history keeps following what was written.
+    //! The limit is a property of the request the cache serves, so a cache created to
+    //! replay that request is given the same one.
+    void setPublicationLimit(int numTokens);
+
 private:
     friend class KvCacheIntrospection;
     friend class Batch;
@@ -952,6 +968,8 @@ private:
     // device-resident residency, recency and write-back scratch describing them in every
     // life cycle at once. Taken when the cache joins a Batch, returned on removal,
     // suspend() and close(). Empty unless some life cycle has its fetch path configured.
+    bool mSparseImagePhase = false;
+    std::optional<int> mPublicationLimit;
 };
 
 } // namespace tensorrt_llm::batch_manager::kv_cache_manager_v2

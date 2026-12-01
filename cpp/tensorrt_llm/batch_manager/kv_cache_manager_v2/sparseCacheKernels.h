@@ -339,9 +339,8 @@ struct alignas(16) SparseCopyDesc
     uint32_t pageTableStride;
     //! Blocks a row's page table describes; an ordinal past them is outside this call.
     uint32_t numBlocks;
-    //! Cells one lease takes in this pool's region. Its bytes can pass 4 GiB, so a lease's
-    //! offset is formed in 64 bits from this and `cellBytes`.
-    uint32_t cellsPerLease;
+    //! Distance in cells between consecutive leases, or consecutive physical pages in a shared pool.
+    uint32_t payloadStride;
     //! Bytes of one cell, which is one buffer's worth of pages.
     uint32_t cellBytes;
 
@@ -479,7 +478,7 @@ struct SparseOutIndexArgs
     int32_t numBuffers;
 
     int32_t cellsPerBuffer;
-    int32_t cellsPerLease;
+    int32_t payloadStride;
     int32_t unitsPerPage;
 };
 
@@ -577,6 +576,9 @@ struct SparseHistoryPublishArgs
 
 //! Launch the history publish. One thread per row.
 void launchSparseHistoryPublish(SparseHistoryPublishArgs const& args, CUstream stream);
+
+//! A rebased block gets a different canonical page. Drop cached units fetched from its previous page.
+void launchSparseInvalidateUnits(SparseArenaView arena, SparseLeaseIndex lease, int first, int count, CUstream stream);
 
 //! Launch the resolve. One CTA per row; enqueues and returns.
 //!

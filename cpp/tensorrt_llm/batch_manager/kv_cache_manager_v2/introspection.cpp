@@ -135,7 +135,7 @@ std::vector<int32_t> KvCacheIntrospection::sparseCacheResidentOrdinals(KvCache c
 std::optional<int> KvCacheIntrospection::sparseCacheBaseCell(KvCache const& kvCache, int lcId, int pool)
 {
     LifeCycleId const id{lcId};
-    if (id >= kvCache.mManager->numLifeCycles() || kvCache.mBatch == nullptr
+    if (id >= kvCache.mManager->numLifeCycles() || kvCache.mBatch == nullptr || kvCache.mBatch->mSharedSparsePages
         || kvCache.mBatch->_sparseArena(id).empty())
     {
         return std::nullopt;
@@ -538,7 +538,7 @@ std::vector<uint8_t> KvCacheIntrospection::sparseUnitCopy(std::vector<uint8_t> c
         desc.pageTableStride = static_cast<uint32_t>(numBlocks);
         desc.numBlocks = static_cast<uint32_t>(numBlocks);
         desc.deviceBase = devicePtr + static_cast<uint64_t>(i) * static_cast<uint64_t>(cellsPerBuffer) * bufferBytes;
-        desc.cellsPerLease = 1;
+        desc.payloadStride = 1;
         desc.cellBytes = static_cast<uint32_t>(bufferBytes);
         desc.layout.numChunks = numChunks;
         desc.layout.chunkBytes = chunkBytes;

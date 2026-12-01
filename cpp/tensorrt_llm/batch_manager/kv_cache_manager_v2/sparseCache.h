@@ -147,11 +147,8 @@ static_assert(SparseEntry::kMaxAge + SparseEntry::kRebaseStep < SparseEntry::kTi
 
 //! The arena slot a row's member holds, or kNoSparseLease when the row carries none.
 //!
-//! This is the whole of a row's published cache state: everything else a kernel needs is
-//! either arithmetic from this index -- a lease's cells and its metadata both sit at a
-//! fixed stride from the arena's bases, see "Why the cache is a flat array of cells" in
-//! SPARSE_ATTENTION_DESIGN.md -- or a constant of the life cycle, which SparseArenaView
-//! carries once per launch rather than once per row.
+//! The lease names a row of residency metadata. For a shared GPU pool it also selects
+//! the private cache's physical page list.
 using SparseLeaseIndex = StrongIndex<int32_t, struct SparseLeaseIndexTag, -1>;
 inline constexpr SparseLeaseIndex kNoSparseLease{};
 
@@ -159,6 +156,9 @@ inline constexpr SparseLeaseIndex kNoSparseLease{};
 //! launch takes it by value and no row carries a copy.
 struct SparseArenaView
 {
+    //! Optional [lease, logical page] map into the sparse GPU pool used by both execution phases.
+    int32_t const* pageTable = nullptr;
+    int32_t pagesPerLease = 0;
     //! Lease i's metadata begins at `metadataBase + i * leaseStride`: one SparseEntry word
     //! per entry, holding the unit resident there and when it was last used.
     //!
@@ -225,13 +225,10 @@ class SparseCellArena;
 // ---------------------------------------------------------------------------
 // SparseCellArena — one life cycle's GPU cells, and the metadata that describes them.
 //
-// A dedicated allocation rather than storage slots, so the life cycle's hot pool group can
-// be host memory without the cache following it there. Every request of a life cycle needs
-// the same number of cells, so this is a fixed-size-block free list.
-//
-// One block holds each pool's cells and a zeroed over-read tail, followed by shared mappings
-// and lease metadata. Cell indices are relative to their pool's base, which is what the
-// fetch reports and what get_sparse_cache_base_address returns for a sparse buffer.
+// Disaggregated decode assigns contiguous cells to each lease. In aggregated serving
+// the payload is a shared pool of pages. Prefill can borrow whole pages and a decode
+// lease addresses its pages through a fixed-size table. Each role's pool has a zeroed
+// over-read tail before the next region.
 // ---------------------------------------------------------------------------
 class SparseCellArena
 {
@@ -241,10 +238,11 @@ public:
     //! @param shape     per-request metadata and cell geometry, fixed by configuration,
     //!                   including one entry per pool of the life cycle.
     //! @param maxLeases  concurrent requests this life cycle can serve.
+    //! @param sharedPages  page count for a shared GPU payload, or zero for contiguous decode leases.
     //!
     //! One region per pool, mirroring the hot pool group: pools partition the life cycle's
     //! buffers by size, and a cell is one buffer, so cells cannot be uniform across them.
-    SparseCellArena(SparseCacheInit const& shape, int maxLeases);
+    SparseCellArena(SparseCacheInit const& shape, int maxLeases, int sharedPages = 0);
 
     ~SparseCellArena() = default;
     SparseCellArena(SparseCellArena&&) noexcept = default;
@@ -308,6 +306,7 @@ private:
     int mMaxLeases = 0;
     size_t mMetadataBytes = 0;
     size_t mNumBytes = 0;
+    int32_t* mPageTable = nullptr;
     TypedVec<PoolIndex, CUdeviceptr> mPoolBase;
     std::byte* mMetadataBase = nullptr;
 

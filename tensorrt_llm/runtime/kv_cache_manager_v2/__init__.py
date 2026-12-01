@@ -147,6 +147,7 @@ class _KVCacheManagerConfigFieldSpec:
     cold_typical_step: object = None
     sparse_max_in_flight_tokens: int = 1
     sparse_queries_per_request: int = 1
+    sparse_local_prefill: bool = False
 
 
 KVCacheManagerConfig.__dataclass_fields__ = _KVCacheManagerConfigFieldSpec.__dataclass_fields__

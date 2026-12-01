@@ -40,6 +40,21 @@ namespace tensorrt_llm::batch_manager::kv_cache_manager_v2
 namespace
 {
 
+//! cuMemcpyBatchAsync requires a non-legacy stream. Preserve the cache stream's producer and consumer order.
+template <typename Submit>
+void onBatchCopyStream(CUstream stream, CachedCudaStream& helper, Submit&& submit)
+{
+    if (stream != nullptr && stream != CU_STREAM_LEGACY)
+    {
+        submit(stream);
+        return;
+    }
+    CudaStream const owner = reinterpret_cast<CudaStream>(stream);
+    helper.waitEvent(CachedCudaEvent(owner));
+    auto join = FuncGuard([&helper, owner] { helper.recordEvent().waitInStream(owner); });
+    submit(helper.handle());
+}
+
 //! Largest batch and longest sequence the declared constraints describe, or zero when none
 //! were declared.
 std::pair<int, int> deriveBounds(KVCacheManagerConfig const& config)
@@ -61,7 +76,7 @@ std::pair<int, int> deriveBounds(KVCacheManagerConfig const& config)
 
 Batch::Batch(KvCacheManager& manager, CUstream stream, std::vector<IndexTableSpec> indexTables,
     std::optional<int> maxBatchSize, std::optional<int> maxBlocksPerSeq, std::optional<PageIndexMode> mode,
-    std::optional<int> maxTotalInputTokens)
+    std::optional<int> maxTotalInputTokens, int sharedSparsePages)
     : mManager(&manager)
     , mCudaStream(stream)
     , mMaxTotalInputTokens(maxTotalInputTokens)
@@ -76,6 +91,13 @@ Batch::Batch(KvCacheManager& manager, CUstream stream, std::vector<IndexTableSpe
 
     mRows = TypedVec<BatchRow, std::shared_ptr<KvCache>>(BatchRow{mMaxBatchSize}, nullptr);
 
+    TLLM_CHECK(sharedSparsePages >= 0);
+    mSharedSparsePages = sharedSparsePages;
+    if (mSharedSparsePages)
+    {
+        TLLM_CHECK_WITH_INFO(manager.config().sparseLocalPrefill, "Shared sparse pages require local prefill");
+        mSparsePagesBound.resize(mMaxBatchSize);
+    }
     _buildSparseArenas();
 
     // Prefer SHARED: one table per life cycle rather than one per layer. The manager
@@ -221,8 +243,9 @@ void Batch::_allocateCopyDesc()
                 // it through a view it loads per work item.
                 desc.deviceBase = run.deviceBase
                     + static_cast<uint64_t>(_sparseArena(lcId).shape().bufferSlotInPool[static_cast<size_t>(buffer)])
-                        * run.cellsPerBuffer * run.bufferBytes;
-                desc.cellsPerLease = static_cast<uint32_t>(run.cellsPerLease);
+                        * (mSharedSparsePages ? 1 : run.cellsPerBuffer) * run.bufferBytes;
+                desc.payloadStride = static_cast<uint32_t>(
+                    mSharedSparsePages ? run.cellsPerLease / run.cellsPerBuffer : run.cellsPerLease);
                 desc.cellBytes = run.bufferBytes;
                 desc.layout = run.layout;
                 desc.width = run.width;
@@ -1408,6 +1431,14 @@ BatchRow Batch::addKvCache(KvCache& kvCache, std::optional<BatchRow> requestedRo
         // its row and its active state be one thing rather than three that can disagree.
         throw LogicError("A KvCache must be resumed before it joins a Batch");
     }
+    if (kvCache.mSparseImagePhase)
+    {
+        auto const bound = kvCache.maxInputLength();
+        TLLM_CHECK_WITH_INFO(!bound.has_value() || kvCache.capacity() - kvCache.historyLength() <= *bound,
+            "A KvCache joins a Batch with capacity - history_length within what the sparse cache holds in flight; "
+            "got %d against %d",
+            kvCache.capacity() - kvCache.historyLength(), *bound);
+    }
     // Binding a row writes it, so the last publish must be done reading it.
     waitPublished();
     BatchRow row{0};
@@ -1460,6 +1491,8 @@ BatchRow Batch::addKvCache(KvCache& kvCache, std::optional<BatchRow> requestedRo
     // Owning from here: the member cannot be destroyed under the Batch, so a caller may
     // keep only the Batch and get the reference back when it leaves.
     mRows[row] = kvCache.shared_from_this();
+    // From here the request writes its sparse history through cells, for good.
+    kvCache.mSparseImagePhase = false;
     kvCache.mBatch = this;
     kvCache.mBatchRow = row;
     return row;
@@ -1532,6 +1565,10 @@ std::shared_ptr<KvCache> Batch::removeKvCache(KvCache& kvCache)
         for (LifeCycleId lc{0}; lc < mManager->numLifeCycles(); ++lc)
         {
             _sparseArena(lc).initialiseLease(leaseOf(row), cudaStream());
+            if (mSharedSparsePages)
+            {
+                mSparsePagesBound[leaseOf(row).value()] = false;
+            }
         }
     }
     _seedRowWatermarks(row, 0, 0);
@@ -1682,8 +1719,128 @@ std::vector<uint8_t> Batch::resize(
     return results;
 }
 
+void Batch::setSparseCachePages(BatchRow row, std::vector<int32_t> const& pages)
+{
+    TLLM_CHECK(mSharedSparsePages && row >= 0 && row < mMaxBatchSize && mRows[row]);
+    TLLM_CHECK(std::ranges::all_of(pages, [this](int page) { return page >= 0 && page < mSharedSparsePages; }));
+    auto const lease = leaseOf(row);
+    TLLM_CHECK_WITH_INFO(!mSparsePagesBound[lease.value()], "Cannot replace the pages of a live sparse cache");
+    for (auto const& arena : mSparseArenas)
+    {
+        if (!arena.empty())
+        {
+            auto const view = arena.view();
+            TLLM_CHECK(static_cast<int>(pages.size()) == view.pagesPerLease);
+            auto const dst
+                = reinterpret_cast<CUdeviceptr>(view.pageTable + static_cast<size_t>(lease.value()) * pages.size());
+            onBatchCopyStream(cudaStream(), mUploadStream,
+                [&](CUstream stream) { copyToDeviceSyncSource(dst, pages.data(), pages.size(), stream); });
+        }
+    }
+    mSparsePagesBound[lease.value()] = true;
+}
+
+void Batch::copySparsePrefillPages(
+    KvCache const& cache, std::vector<int32_t> const& pages, int begin, int end, bool toHost)
+{
+    _transferSparsePages(cache, pages, begin, end, toHost ? SparsePageTransfer::kBackup : SparsePageTransfer::kRestore);
+}
+
+void Batch::zeroSparseHome(KvCache const& cache, int end)
+{
+    TLLM_CHECK(cache.numCommittedTokens() == 0);
+    _transferSparsePages(cache, {}, 0, end, SparsePageTransfer::kZero);
+}
+
+void Batch::_transferSparsePages(
+    KvCache const& cache, std::vector<int32_t> const& pages, int begin, int end, SparsePageTransfer transfer)
+{
+    bool const zero = transfer == SparsePageTransfer::kZero;
+    bool const toHost = transfer == SparsePageTransfer::kBackup;
+    TLLM_CHECK(
+        mSharedSparsePages && &cache.manager() == mManager && cache.isActive() && cache.cudaStream() == cudaStream());
+    auto const lock = mManager->lockShared();
+    TLLM_CHECK(begin >= 0 && begin <= end && end <= cache.capacity());
+    if (begin == end)
+    {
+        return;
+    }
+    int const width = mManager->config().tokensPerBlock;
+    int const first = begin / width;
+    int const limit = divUp(end, width);
+    TLLM_CHECK(zero || static_cast<size_t>(limit) <= pages.size());
+    std::vector<CUdeviceptr> src, dst;
+    std::vector<size_t> sizes;
+    for (LifeCycleId lc{0}; lc < mManager->numLifeCycles(); ++lc)
+    {
+        auto const& arena = mSparseArenas[lc];
+        if (arena.empty())
+        {
+            continue;
+        }
+        auto const homeSlots = cache.getBasePageIndices(lc);
+        TLLM_CHECK(limit <= homeSlots.size());
+        for (auto const& buffer : mManager->_sparseBufferPlan(lc))
+        {
+            auto const base = mManager->getMemPoolBaseAddress(buffer.id.layerId, buffer.id.role, PageIndexMode::SHARED);
+            auto const conv = mManager->getPageIndexConverter(buffer.id.layerId, buffer.id.role);
+            TLLM_CHECK(conv.expansion == 1 && buffer.size % width == 0);
+            size_t const bytes = buffer.size / width;
+            int const layers = arena.shape().pools.at(buffer.poolIndex.value()).second;
+            for (int i = first; i < limit; ++i)
+            {
+                TLLM_CHECK(homeSlots[i] >= 0);
+                size_t const offset = static_cast<size_t>(std::max(0, begin - i * width)) * bytes;
+                CUdeviceptr const home = base + static_cast<size_t>(homeSlots[i]) * conv.scale * buffer.size + offset;
+                size_t const count = static_cast<size_t>(std::min(width, end - i * width)) * bytes - offset;
+                if (zero)
+                {
+                    cuCheck(cuMemsetD8Async(home, 0, count, cudaStream()));
+                    continue;
+                }
+                TLLM_CHECK(pages[i] >= 0 && pages[i] < mSharedSparsePages);
+                CUdeviceptr const gpu = arena.base(buffer.poolIndex)
+                    + (static_cast<size_t>(pages[i]) * layers + buffer.slotInPool) * buffer.size + offset;
+                src.push_back(toHost ? gpu : home);
+                dst.push_back(toHost ? home : gpu);
+                sizes.push_back(count);
+            }
+        }
+    }
+    if (sizes.empty())
+    {
+        return;
+    }
+    CUmemcpyAttributes attributes{};
+    attributes.srcAccessOrder = CU_MEMCPY_SRC_ACCESS_ORDER_STREAM;
+    size_t firstCopy = 0;
+    onBatchCopyStream(cudaStream(), mUploadStream,
+        [&](CUstream stream)
+        {
+            cuCheck(cuMemcpyBatchAsync(
+                dst.data(), src.data(), sizes.data(), sizes.size(), &attributes, &firstCopy, 1, stream));
+        });
+}
+
+void Batch::_invalidateSparseBlock(BatchRow row, LifeCycleId lifeCycle, BlockOrdinal block)
+{
+    auto const& arena = _sparseArena(lifeCycle);
+    if (!arena.empty())
+    {
+        int const units = mManager->sparseCacheUnitsPerPage(lifeCycle);
+        launchSparseInvalidateUnits(arena.view(), leaseOf(row), block.value() * units, units, cudaStream());
+    }
+}
+
 void Batch::publish()
 {
+    if (mSharedSparsePages)
+    {
+        for (BatchRow row{0}; row < mMaxBatchSize; ++row)
+        {
+            TLLM_CHECK(!mRows[row] || mSparsePagesBound[leaseOf(row).value()]);
+        }
+    }
     // A step's work-list counters start here, all of them at once: per layer and per
     // direction they are independent, and one clear at the head of a step keeps a
     // non-kernel node out from between every resolve and whatever ran before it.
@@ -2044,7 +2201,7 @@ void Batch::prepareSparseWriteIndices(
         indices.bufferBase = runBase;
         indices.numBuffers = runEnd - runBase;
         indices.cellsPerBuffer = copy.cellsPerBuffer;
-        indices.cellsPerLease = copy.cellsPerLease;
+        indices.payloadStride = mSharedSparsePages ? copy.cellsPerLease / copy.cellsPerBuffer : copy.cellsPerLease;
         indices.unitsPerPage = unitsPerPage;
         launchSparseOutIndices(indices, stream);
     }
@@ -2155,6 +2312,13 @@ void Batch::fetchSparsePages(std::vector<BufferId> const& buffers, int32_t const
         "layer naming it; call resolveSparseSelection() then fetchResolvedPages()");
     resolveSparseSelection(buffers, selected, selectionWidth, streamOpt);
     fetchResolvedPages(buffers, selected, selectionWidth, out, streamOpt);
+}
+
+void Batch::restartSparseSelection(std::vector<BufferId> const& buffers, CUstream stream)
+{
+    auto const span = mManager->_sparseLayerSpan(buffers, "restartSparseSelection");
+    auto const work = _sparseFetchWork(sparseStepScratch(span.lifeCycle), span.selectionSlot);
+    cuCheck(cuMemsetD32Async(reinterpret_cast<CUdeviceptr>(work.total), 0U, 1, stream));
 }
 
 void Batch::resolveSparseSelection(std::vector<BufferId> const& buffers, int32_t const* selected, int selectionWidth,
@@ -2287,7 +2451,7 @@ void Batch::fetchResolvedPages(std::vector<BufferId> const& buffers, int32_t con
         indices.bufferBase = runBase;
         indices.numBuffers = runEnd - runBase;
         indices.cellsPerBuffer = pool.cellsPerBuffer;
-        indices.cellsPerLease = pool.cellsPerLease;
+        indices.payloadStride = mSharedSparsePages ? pool.cellsPerLease / pool.cellsPerBuffer : pool.cellsPerLease;
         indices.unitsPerPage = unitsPerPage;
         launchSparseOutIndices(indices, stream);
     }
@@ -2348,7 +2512,7 @@ void Batch::_buildSparseArenas()
         // because the arena is indexed by the storage pool index rather than by a dense
         // numbering of its own. It stays {0, 0}: holding no cells, it takes no space, and its
         // base is simply where the next pool's region starts.
-        mSparseArenas[lcId] = SparseCellArena(shape, maxLeases);
+        mSparseArenas[lcId] = SparseCellArena(shape, maxLeases, mSharedSparsePages);
     }
 }
 

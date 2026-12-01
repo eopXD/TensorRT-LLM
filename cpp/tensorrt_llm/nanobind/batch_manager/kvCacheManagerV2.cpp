@@ -2033,7 +2033,8 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
                 bool textOnly, bool enablePartialCommit, kv::PoolRebalanceConfig poolRebalance,
                 kv::Priority coldTierOffloadMinPriority, std::optional<size_t> hostSparsePoolQuota,
                 std::vector<kv::RegionConfig> regions, kv::HostMemBackingConfig hostMemBacking,
-                std::optional<kv::BatchDesc> coldTypicalStep, int sparseMaxInFlightTokens, int sparseQueriesPerRequest)
+                std::optional<kv::BatchDesc> coldTypicalStep, int sparseMaxInFlightTokens, int sparseQueriesPerRequest,
+                bool sparseLocalPrefill)
             {
                 new (cfg) kv::KVCacheManagerConfig();
                 cfg->tokensPerBlock = tokensPerBlock;
@@ -2065,6 +2066,7 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
                 cfg->coldTypicalStep = std::move(coldTypicalStep);
                 cfg->sparseMaxInFlightTokens = sparseMaxInFlightTokens;
                 cfg->sparseQueriesPerRequest = sparseQueriesPerRequest;
+                cfg->sparseLocalPrefill = sparseLocalPrefill;
                 // Mirror Python's __post_init__: validate at construction. Config-integrity
                 // failures raise AssertionError (translated below).
                 cfg->validate();
@@ -2082,7 +2084,8 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
             nb::arg("host_mem_backing") = kv::HostMemBackingConfig{},
             nb::arg("cold_typical_step").none() = std::nullopt,
             nb::arg("sparse_max_in_flight_tokens") = kv::KVCacheManagerConfig{}.sparseMaxInFlightTokens,
-            nb::arg("sparse_queries_per_request") = kv::KVCacheManagerConfig{}.sparseQueriesPerRequest)
+            nb::arg("sparse_queries_per_request") = kv::KVCacheManagerConfig{}.sparseQueriesPerRequest,
+            nb::arg("sparse_local_prefill") = false)
         .def_rw("tokens_per_block", &kv::KVCacheManagerConfig::tokensPerBlock)
         .def_rw("cache_tiers", &kv::KVCacheManagerConfig::cacheTiers)
         .def_rw("layers", &kv::KVCacheManagerConfig::layers)
@@ -2100,6 +2103,7 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
             "Typical step that sizes the cold (host / disk) tiers' pool groups. None keeps the hot tier's "
             "per-layer-group slot-count proportions at cold page sizes.")
         .def_rw("constraints", &kv::KVCacheManagerConfig::constraints)
+        .def_rw("sparse_local_prefill", &kv::KVCacheManagerConfig::sparseLocalPrefill)
         .def_rw("sparse_max_in_flight_tokens", &kv::KVCacheManagerConfig::sparseMaxInFlightTokens,
             "Tokens a request with a sparse fetch path may hold between history_length and capacity.\n\n"
             "Those tokens are in flight: a unit they complete has no host copy until history passes "
@@ -2199,6 +2203,8 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
             { return self.resize(capacity, historyLength); },
             nb::arg("capacity") = std::nullopt, nb::arg("history_length") = std::nullopt,
             nb::call_guard<nb::gil_scoped_release>())
+        .def_prop_ro("in_sparse_image_phase", &kv::KvCache::inSparseImagePhase)
+        .def_prop_rw("publication_limit", &kv::KvCache::publicationLimit, &kv::KvCache::setPublicationLimit)
         .def_prop_ro(
             "max_input_length", [](kv::KvCache const& self) { return self.maxInputLength(); },
             nb::call_guard<nb::gil_scoped_release>(),
@@ -3099,14 +3105,14 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
             [](kv::Batch* self, kv::KvCacheManager& manager, intptr_t stream,
                 std::vector<kv::IndexTableSpec> indexTables, std::optional<int> maxBatchSize,
                 std::optional<int> maxBlocksPerSeq, std::optional<kv::PageIndexMode> mode,
-                std::optional<int> maxTotalInputTokens)
+                std::optional<int> maxTotalInputTokens, int sharedSparsePages)
             {
                 new (self) kv::Batch(manager, reinterpret_cast<CUstream>(stream), std::move(indexTables), maxBatchSize,
-                    maxBlocksPerSeq, mode, maxTotalInputTokens);
+                    maxBlocksPerSeq, mode, maxTotalInputTokens, sharedSparsePages);
             },
             nb::arg("manager"), nb::arg("stream"), nb::arg("index_tables"), nb::arg("max_batch_size") = nb::none(),
             nb::arg("max_blocks_per_seq") = nb::none(), nb::arg("mode") = nb::none(),
-            nb::arg("max_total_input_tokens") = nb::none(), nb::keep_alive<1, 2>(),
+            nb::arg("max_total_input_tokens") = nb::none(), nb::arg("shared_sparse_pages") = 0, nb::keep_alive<1, 2>(),
             "The KV caches stepped together, and their device-side page tables.\n\n"
             "index_tables names what a consumer needs addressable together, and is required: pass [] "
             "to convert no indices, which is a choice about what the consumer reads rather than an "
@@ -3425,6 +3431,11 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
             "only to run ahead of that, and then order it against the batch's stream yourself: the "
             "resolve's scratch and counters are batch state the step clears on that stream.")
         .def(
+            "restart_sparse_selection",
+            [](kv::Batch& self, std::vector<kv::BufferId> const& buffers, intptr_t stream)
+            { self.restartSparseSelection(buffers, reinterpret_cast<CUstream>(stream)); },
+            nb::arg("buffers"), nb::arg("stream"))
+        .def(
             "resolve_sparse_selection",
             [](kv::Batch& self, std::vector<kv::BufferId> const& buffers, DeviceArray2D const& selected,
                 nb::object stream)
@@ -3648,6 +3659,14 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
             "The stream the Batch and every member run on. Assigning moves the Batch and every "
             "member onto the new stream, which first waits on what the old one has queued.")
         .def_prop_ro("max_batch_size", &kv::Batch::maxBatchSize)
+        .def("copy_sparse_prefill_pages", &kv::Batch::copySparsePrefillPages, nb::arg("cache"), nb::arg("pages"),
+            nb::arg("begin"), nb::arg("end"), nb::arg("to_host"))
+        .def("zero_sparse_home", &kv::Batch::zeroSparseHome, nb::arg("cache"), nb::arg("end"))
+        .def(
+            "set_sparse_cache_pages",
+            [](kv::Batch& self, int row, std::vector<int32_t> const& pages)
+            { self.setSparseCachePages(kv::BatchRow{row}, pages); },
+            nb::arg("row"), nb::arg("pages"))
         .def("get_sparse_cache_base_address", &kv::Batch::getSparseCacheBaseAddress, nb::arg("layer_id"),
             nb::arg("data_role"), nb::call_guard<nb::gil_scoped_release>(),
             "Base of the sparse cache arena backing this buffer, for a consumer reading units the "

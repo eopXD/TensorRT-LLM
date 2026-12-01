@@ -224,7 +224,18 @@ public:
     //! under in-flight batching does.
     explicit Batch(KvCacheManager& manager, CUstream stream, std::vector<IndexTableSpec> indexTables,
         std::optional<int> maxBatchSize = std::nullopt, std::optional<int> maxBlocksPerSeq = std::nullopt,
-        std::optional<PageIndexMode> mode = std::nullopt, std::optional<int> maxTotalInputTokens = std::nullopt);
+        std::optional<PageIndexMode> mode = std::nullopt, std::optional<int> maxTotalInputTokens = std::nullopt,
+        int sharedSparsePages = 0);
+
+    //! Bind the physical sparse pages that hold a decode row's private cache.
+    void setSparseCachePages(BatchRow row, std::vector<int32_t> const& pages);
+
+    //! Transfer the token range [begin, end) between request-owned GPU pages and the host history.
+    void copySparsePrefillPages(
+        KvCache const& cache, std::vector<int32_t> const& pages, int begin, int end, bool toHost);
+
+    //! Initialize a synthetic request's sparse history before its first decode.
+    void zeroSparseHome(KvCache const& cache, int end);
 
     //! The stream the Batch and every member run on.
     [[nodiscard]] CUstream cudaStream() const noexcept
@@ -522,6 +533,10 @@ public:
 
     //! Resolve one selection, admitting what it names and listing what has to be copied.
     //!
+    //! Start another resolution of this selection between publications, after every member
+    //! layer has consumed its previous miss list. Residency and write reservations survive.
+    void restartSparseSelection(std::vector<BufferId> const& buffers, CUstream stream);
+
     //! The first half of fetchSparsePages, split out for the layers that share a selection:
     //! they resolve once between them and then fetch a layer at a time. `buffers` names any
     //! one member layer -- the residency and the miss list belong to the selection, not to
@@ -775,6 +790,8 @@ private:
 
     friend class KvCache;
 
+    void _invalidateSparseBlock(BatchRow row, LifeCycleId lifeCycle, BlockOrdinal block);
+
     //! Called by a member being destroyed. Unreachable while seated -- the Batch holds a
     //! reference, so the destructor cannot run -- and kept as the assertion of that.
     void _detach(KvCache& kvCache) noexcept;
@@ -911,7 +928,17 @@ private:
     //! A staged element offset, as an address in the mirror.
     [[nodiscard]] CUdeviceptr _mirrorAt(BufName name) const noexcept;
 
-    //! Size the arenas from mMaxBatchSize, so every row the Batch can seat has a lease.
+    enum class SparsePageTransfer
+    {
+        kBackup,
+        kRestore,
+        kZero
+    };
+    void _transferSparsePages(
+        KvCache const& cache, std::vector<int32_t> const& pages, int begin, int end, SparsePageTransfer transfer);
+    int mSharedSparsePages = 0;
+    std::vector<bool> mSparsePagesBound;
+    //! Set up payload pools and the residency metadata shared by each row's kernels.
     void _buildSparseArenas();
 
     //! Everything a sparse copy needs that follows from configuration alone: the two pools,

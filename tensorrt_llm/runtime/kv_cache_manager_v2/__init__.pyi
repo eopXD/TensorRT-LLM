@@ -650,6 +650,7 @@ class KVCacheManagerConfig:
     # resolved, and the step that fetches it is fatal to the process. A cache of this many
     # selections beside the in-flight units holds every row.
     sparse_queries_per_request: int = 1
+    sparse_local_prefill: bool = False
     @property
     def enable_swa_scratch_reuse(self) -> bool: ...
 
@@ -914,6 +915,12 @@ class _KVCache:
     ) -> Iterator[int]: ...
     def resize(self, capacity: int | None, history_length: int | None = None) -> bool: ...
     @property
+    def in_sparse_image_phase(self) -> bool: ...
+    @property
+    def publication_limit(self) -> int | None: ...
+    @publication_limit.setter
+    def publication_limit(self, num_tokens: int) -> None: ...
+    @property
     def max_input_length(self) -> int | None:
         """Bound on ``capacity - history_length``: how far capacity may outrun the watermark.
 
@@ -1168,6 +1175,7 @@ class Batch:
         max_blocks_per_seq: int | None = None,
         mode: PageIndexMode | None = None,
         max_total_input_tokens: int | None = None,
+        shared_sparse_pages: int = 0,
     ) -> None:
         """Bound the device arrays, whose shape must not change between steps.
 
@@ -1425,6 +1433,11 @@ class Batch:
     def cuda_stream(self, cuda_stream: CudaStream) -> None: ...
     @property
     def max_batch_size(self) -> int: ...
+    def copy_sparse_prefill_pages(
+        self, cache: _KVCache, pages: Sequence[int], begin: int, end: int, to_host: bool
+    ) -> None: ...
+    def zero_sparse_home(self, cache: _KVCache, end: int) -> None: ...
+    def set_sparse_cache_pages(self, row: BatchRow, pages: Sequence[int]) -> None: ...
     def get_sparse_cache_base_address(self, layer_id: LayerId, data_role: DataRole) -> MemAddress:
         """Base of the sparse cache arena backing this buffer. Raises if it has no fetch path.
 
@@ -1746,6 +1759,10 @@ class Batch:
         Serving prefill from a host-resident history is an open design question; see
         SPARSE_ATTENTION_DESIGN.md.
         """
+
+    def restart_sparse_selection(self, buffers: Sequence[BufferId], stream: CudaStream) -> None:
+        """Clear this selection's copy count before resolving it again under the same publication."""
+        ...
 
     def resolve_sparse_selection(
         self,

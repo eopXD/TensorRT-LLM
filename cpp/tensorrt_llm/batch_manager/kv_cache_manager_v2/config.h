@@ -777,6 +777,8 @@ struct KVCacheManagerConfig
     // several tokens and keeps a prefix of them needs the widest gap a request reaches
     // between one history advance and the next.
     int sparseMaxInFlightTokens = 1;
+    //! Context requests can grow their GPU working set until they take their first decode lease.
+    bool sparseLocalPrefill = false;
 
     // Query tokens a request with a sparse fetch path may feed one step. A fetch takes one
     // selection row per request, this many selections of numSelectedBlocks back to back, and

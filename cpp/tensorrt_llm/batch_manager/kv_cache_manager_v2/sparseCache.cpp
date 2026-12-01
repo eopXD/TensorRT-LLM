@@ -57,7 +57,7 @@ size_t leaseBytes(SparseCacheInit const& shape)
 // SparseCellArena
 // ---------------------------------------------------------------------------
 
-SparseCellArena::SparseCellArena(SparseCacheInit const& shape, int maxLeases)
+SparseCellArena::SparseCellArena(SparseCacheInit const& shape, int maxLeases, int sharedPages)
     : mShape(shape)
 {
     CUstream const stream = nullptr;
@@ -112,7 +112,11 @@ SparseCellArena::SparseCellArena(SparseCacheInit const& shape, int maxLeases)
     for (auto const& [bytes, buffers] : mShape.pools)
     {
         regionOffset.push_back(cellBytes);
-        auto const payloadBytes = static_cast<size_t>(maxLeases) * buffers * mShape.cellsPerBuffer * bytes;
+        size_t const pages
+            = sharedPages ? static_cast<size_t>(sharedPages) : static_cast<size_t>(maxLeases) * mShape.cellsPerBuffer;
+        TLLM_CHECK_WITH_INFO(pages * buffers <= static_cast<size_t>(INT32_MAX) / unitsPerCell,
+            "Sparse payload token indices exceed int32 capacity");
+        auto const payloadBytes = pages * buffers * bytes;
         auto const tailBytes = kTailUnits * (bytes / unitsPerCell);
         if (tailBytes > 0)
         {
@@ -126,11 +130,18 @@ SparseCellArena::SparseCellArena(SparseCacheInit const& shape, int maxLeases)
     size_t const selectionBytes = alignedBytes(sizeof(int32_t) * static_cast<size_t>(mShape.numLayers));
     size_t const sharedBytes = layerBytes + slotBytes + selectionBytes;
 
-    mNumBytes = cellBytes + sharedBytes + static_cast<size_t>(maxLeases) * mMetadataBytes;
+    auto const tableOffset = cellBytes + sharedBytes + static_cast<size_t>(maxLeases) * mMetadataBytes;
+    size_t const tableBytes = sharedPages ? sizeof(int32_t) * static_cast<size_t>(maxLeases) * shape.cellsPerBuffer : 0;
+    mNumBytes = tableOffset + tableBytes;
 
     CUdeviceptr base = 0;
     cuCheck(cuMemAlloc(&base, mNumBytes));
     mMemory = CudaUniqPtr<>{reinterpret_cast<std::byte*>(base)};
+    if (sharedPages)
+    {
+        mPageTable = reinterpret_cast<int32_t*>(base + tableOffset);
+        cuCheck(cuMemsetD32Async(base + tableOffset, UINT32_MAX, tableBytes / sizeof(int32_t), stream));
+    }
 
     for (auto const& [offset, bytes] : tailRegions)
     {
@@ -183,6 +194,8 @@ void SparseCellArena::initialiseLease(SparseLeaseIndex slot, CUstream stream)
 SparseArenaView SparseCellArena::view() const noexcept
 {
     SparseArenaView out;
+    out.pageTable = mPageTable;
+    out.pagesPerLease = mShape.cellsPerBuffer;
     out.metadataBase = mMetadataBase;
     out.leaseStride = mMetadataBytes;
     out.bufferSlotInPool = mSharedSlotInPool;

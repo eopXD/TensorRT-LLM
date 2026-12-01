@@ -967,6 +967,19 @@ class KVCacheV2Scheduler(RequestScheduler):
                         break
                     if other.py_request_id in demoted_ids:
                         protected.add(other.py_request_id)
+            if getattr(self.kv_cache_manager, "sparse_prefill_waiter", None) == req.py_request_id:
+                self.kv_cache_manager.sparse_prefill_waiter = None
+                # Backed sparse images become available on suspension even with no cold tier.
+                for victim in reversed(requests_list[pending_ctx_index[req.py_request_id] + 1 :]):
+                    if (
+                        victim.py_request_id not in protected
+                        and self.kv_cache_manager.owns_sparse_prefill_pages(victim.py_request_id)
+                        and self._is_evictable(victim, inflight_request_ids)
+                    ):
+                        self._suspend_request(victim)
+                        evicted.append(victim)
+                        return True
+                return False
             return self._try_preempt_for_pages(
                 requests_list,
                 protected,
@@ -2754,13 +2767,15 @@ class KVCacheV2Scheduler(RequestScheduler):
 
     # States in which an in-flight KV transfer still owns pages it is about to
     # release: a context-only request sending its cache after prefill, one
-    # whose send landed and which the executor has yet to reap, and a
-    # generation request receiving a cache.
+    # whose send landed and which the executor has yet to reap, a generation
+    # request receiving a cache, and a request whose sparse history is being
+    # copied to host memory between its prefill and its first decode step.
     _TRANSFER_HOLDING_STATE_VALUES = frozenset(
         {
             LlmRequestState.DISAGG_CONTEXT_TRANS_IN_PROGRESS.value,
             LlmRequestState.DISAGG_CONTEXT_COMPLETE.value,
             LlmRequestState.DISAGG_GENERATION_TRANS_IN_PROGRESS.value,
+            LlmRequestState.SPARSE_KV_HOST_BACKING_IN_PROGRESS.value,
         }
     )
 

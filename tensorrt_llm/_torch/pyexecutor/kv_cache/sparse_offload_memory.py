@@ -158,7 +158,7 @@ class SparseArenaShape:
         """GPU bytes one lease adds to the arena."""
         return self.cells_per_buffer * sum(self.cell_bytes) + self.lease_metadata_bytes
 
-    def arena_bytes(self, max_leases: int) -> int:
+    def arena_bytes(self, max_leases: int, shared_pages: int = 0) -> int:
         """Return the GPU bytes of an arena sized for ``max_leases`` leases."""
         # One region per pool. Buffers of one cell size share a pool, so a region
         # holds every lease's cells of every buffer of that size, then one fixed
@@ -166,9 +166,10 @@ class SparseArenaShape:
         buffers_by_cell_bytes: dict[int, int] = defaultdict(int)
         for cell_bytes in self.cell_bytes:
             buffers_by_cell_bytes[cell_bytes] += 1
+        pages = shared_pages or max_leases * self.cells_per_buffer
         cell_regions = sum(
             pad_up(
-                max_leases * num_buffers * self.cells_per_buffer * cell_bytes
+                pages * num_buffers * cell_bytes
                 + _SPARSE_ARENA_TAIL_UNITS * (cell_bytes // self.units_per_cell),
                 SPARSE_ARENA_ALIGNMENT,
             )
@@ -181,7 +182,8 @@ class SparseArenaShape:
             self.num_layers,  # metadata row each layer resolves within
         )
         shared = sum(_index_array_bytes(n) for n in shared_arrays)
-        return cell_regions + shared + max_leases * self.lease_metadata_bytes
+        page_table = max_leases * self.cells_per_buffer * _INDEX_BYTES if shared_pages else 0
+        return cell_regions + shared + max_leases * self.lease_metadata_bytes + page_table
 
 
 def _fetched_sparse_buffers(layer: LayerConfig) -> list[BufferConfig]:
@@ -288,7 +290,7 @@ def sparse_arena_shapes(
     return shapes
 
 
-def sparse_arena_bytes(config: KVCacheManagerConfig, max_leases: int) -> int:
+def sparse_arena_bytes(config: KVCacheManagerConfig, max_leases: int, shared_pages: int = 0) -> int:
     """Return the GPU bytes of every sparse arena the Batch allocates.
 
     ``max_leases`` is the Batch's row count, which is what the arenas are sized
@@ -307,7 +309,72 @@ def sparse_arena_bytes(config: KVCacheManagerConfig, max_leases: int) -> int:
     shapes = sparse_arena_shapes(config.layers, tokens_per_block=config.tokens_per_block)
     if not shapes or max_leases <= 0:
         return 0
-    return sum(shape.arena_bytes(max_leases) for shape in shapes)
+    return sum(shape.arena_bytes(max_leases, shared_pages) for shape in shapes)
+
+
+def size_shared_sparse_pool(
+    config: KVCacheManagerConfig,
+    *,
+    max_batch_size: int,
+    max_prefill_tokens: int,
+    typical_decode_tokens: int,
+    device_budget: int | None,
+    device_granularity: int,
+) -> tuple[int, int]:
+    """Return shared GPU pages and pages per decode request on an aggregated worker.
+
+    Size for one long prefill beside as many typical decodes as fit. All pages
+    can change owners at runtime. The host-backed buffers' dense siblings must
+    fit the same workload and every native constraint within their own quota.
+    """
+    width = config.tokens_per_block
+    shapes = sparse_arena_shapes(config.layers, tokens_per_block=width)
+    decode_widths = {shape.cells_per_buffer for shape in shapes}
+    if len(decode_widths) != 1:
+        raise ValueError("Shared sparse GPU pages require a common decode page count across layers")
+    (decode_pages,) = decode_widths
+    prefill_pages = ceil_div(max_prefill_tokens, width)
+    typical_pages = ceil_div(typical_decode_tokens, width)
+    native_floor = max(
+        (
+            sum(ceil_div(req.capacity, width) * req.beam_width for req in batch.kv_caches)
+            for batch in config.constraints
+        ),
+        default=0,
+    )
+    dense_pools = [
+        pool_size
+        for page in life_cycle_pages(config.layers, width)
+        for pool_size in page.device_pool_bytes
+    ]
+
+    def mix(requests: int) -> tuple[int, int]:
+        pages = max(prefill_pages, decode_pages) + (requests - 1) * decode_pages
+        history = max(
+            native_floor, max(prefill_pages, typical_pages) + (requests - 1) * typical_pages
+        )
+        slots = math.ceil(history / config.max_util_for_resume)
+        dense = sum(pad_up(slots * size, device_granularity) for size in dense_pools)
+        sparse = sum(shape.arena_bytes(max_batch_size, pages) for shape in shapes)
+        return pages, dense + sparse
+
+    if device_budget is None:
+        return mix(max_batch_size)[0], decode_pages
+    pages, minimum = mix(1)
+    if minimum > device_budget:
+        raise ValueError(
+            f"Aggregated sparse KV offload needs {minimum} GPU bytes for one "
+            f"{max_prefill_tokens}-token prefill, decode working pages and dense history, "
+            f"but only {device_budget} bytes remain after offload metadata"
+        )
+    lo, hi = 1, max_batch_size
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        if mix(mid)[1] <= device_budget:
+            lo = mid
+        else:
+            hi = mid - 1
+    return mix(lo)[0], decode_pages
 
 
 def sparse_history_bytes_per_block(layers: Sequence[LayerConfig]) -> int:

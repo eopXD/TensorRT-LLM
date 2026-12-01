@@ -2648,6 +2648,32 @@ class TestContextPreemption:
         assert ids(out.recompute_paused_requests) == [99]
         assert ids(out.context_requests) == []
 
+    @pytest.mark.parametrize("cold_tier", [False, True])
+    def test_sparse_prefill_pressure_suspends_a_backed_younger_image(self, cold_tier):
+        manager = make_kv_cache_manager(has_cache_tier_below_gpu=cold_tier)
+        older = make_ctx_request(1, 100, is_first_context_chunk=False)
+        younger = make_ctx_request(2, 100, is_first_context_chunk=False)
+        suspended = set()
+
+        def resize(request, _num_tokens):
+            if request is older and younger.py_request_id not in suspended:
+                manager.sparse_prefill_waiter = older.py_request_id
+                return False
+            manager.sparse_prefill_waiter = None
+            return True
+
+        manager.resize_context.side_effect = resize
+        manager.owns_sparse_prefill_pages.side_effect = lambda rid: rid == younger.py_request_id
+        manager.suspend_request.side_effect = lambda request: suspended.add(request.py_request_id)
+        scheduler = make_scheduler(manager, max_num_tokens=1000)
+        first = scheduler.schedule_request([older, younger], set())
+        assert first.recompute_paused_requests == []
+        manager.suspend_request.assert_called_once_with(younger)
+
+        second = scheduler.schedule_request([older, younger], set())
+        assert older in second.context_requests
+        manager.preempt_request.assert_not_called()
+
     def test_chunked_context_out_of_pages_preempts(self):
         mgr = make_kv_cache_manager(
             resize_context_fn=_out_of_pages_for(0),

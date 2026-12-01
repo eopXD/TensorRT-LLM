@@ -78,8 +78,11 @@ void LlmRequest::createSerializedResult(std::vector<char>& serializedResult, boo
 /// Note that there is some dependency on the order of operations in this method. Modify with care!
 std::optional<executor::Result> LlmRequest::createResult()
 {
+    // A request waiting for its sparse KV to reach host memory has sampled its first token
+    // already, and streams it like any other.
     auto const streamingInProgress = mIsStreaming
-        && (mState == LlmRequestState::kGENERATION_IN_PROGRESS || mState == LlmRequestState::kGENERATION_TO_COMPLETE);
+        && (mState == LlmRequestState::kGENERATION_IN_PROGRESS || mState == LlmRequestState::kGENERATION_TO_COMPLETE
+            || mState == LlmRequestState::kSPARSE_KV_HOST_BACKING_IN_PROGRESS);
     if (!(isFinished() || streamingInProgress))
     {
         return std::nullopt;

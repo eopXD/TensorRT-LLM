@@ -66,6 +66,9 @@ enum class LlmRequestState : int32_t
                                             /// after computation finished
     kDISAGG_CONTEXT_COMPLETE = 22,          ///< Context-only request finished kv cache transmission.
     kDISAGG_GENERATION_WAIT_TOKENS = 23,    ///< Generation-only request waiting for ctx/draft tokens to be received
+    kSPARSE_KV_HOST_BACKING_IN_PROGRESS
+    = 24,                                   ///< Prefill finished on this worker; waiting for the prompt's sparse KV to
+                                            /// be copied to host memory before the first decode step
 
     // error states
     kDISAGG_TRANS_ERROR = -1, ///< Error occurred during kv cache transmission
@@ -1087,6 +1090,11 @@ public:
         return mState == LlmRequestState::kDISAGG_GENERATION_TRANS_IN_PROGRESS;
     }
 
+    [[nodiscard]] bool isSparseKvHostBackingInProgress() const noexcept
+    {
+        return mState == LlmRequestState::kSPARSE_KV_HOST_BACKING_IN_PROGRESS;
+    }
+
     [[nodiscard]] bool isDisaggContextTransmissionState() const noexcept
     {
         return mState == LlmRequestState::kDISAGG_CONTEXT_TRANS_IN_PROGRESS
@@ -1112,6 +1120,7 @@ public:
         case batch_manager::LlmRequestState::kDISAGG_GENERATION_INIT:
         case batch_manager::LlmRequestState::kDISAGG_GENERATION_TRANS_IN_PROGRESS:
         case batch_manager::LlmRequestState::kDISAGG_GENERATION_WAIT_TOKENS:
+        case batch_manager::LlmRequestState::kSPARSE_KV_HOST_BACKING_IN_PROGRESS:
             return executor::RequestStage::kGENERATION_IN_PROGRESS;
         default: TLLM_LOG_ERROR("Unexpected request state."); return executor::RequestStage::kGENERATION_COMPLETE;
         }

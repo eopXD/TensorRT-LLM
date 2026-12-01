@@ -72,9 +72,10 @@ from . import config_utils
 from .config_utils import (MambaKVCacheParams, _is_sliding_attention_layer,
                            extract_mamba_kv_cache_params,
                            get_layer_attention_window, is_decode_only,
-                           is_hybrid_linear, is_kimi_linear, is_mla,
-                           is_nemotron_hybrid, is_qwen3_hybrid, is_qwen4_exp,
-                           resolve_vocab_size, uses_vswa_kv_cache_layout)
+                           is_disagg_enabled, is_hybrid_linear, is_kimi_linear,
+                           is_mla, is_nemotron_hybrid, is_qwen3_hybrid,
+                           is_qwen4_exp, resolve_vocab_size,
+                           uses_vswa_kv_cache_layout)
 from .connectors.kv_cache_connector import KvCacheConnectorManager
 from .dwdp import DwdpManager
 from .engine.lora import make_lora_model_config
@@ -285,13 +286,6 @@ def _resolve_disagg_transceiver_route(
         # defaults use the global C++ fallback, matching transceiver creation.
         runtime = None
     return backend, runtime
-
-
-def is_disagg_enabled(
-        cache_transceiver_config: Optional[CacheTransceiverConfig]) -> bool:
-    """Whether this executor participates in disaggregated serving."""
-    return (cache_transceiver_config is not None
-            and cache_transceiver_config.backend is not None)
 
 
 def is_agg_helix(
@@ -2433,11 +2427,11 @@ class KvCacheCreator:
         profiled_mla_chunks = (profiled_forward
                                and self._mla_chunked_profile_length is not None)
         # A decode-only worker never runs the context-MLA gather.
-        w_bytes_per_token = (0 if profiled_mla_chunks
-                             or is_decode_only(self._sparse_attention_config)
-                             else get_attention_workspace_bytes_per_token(
-                                 self._model_engine.model.model_config,
-                                 self._mapping))
+        w_bytes_per_token = (
+            0 if profiled_mla_chunks
+            or is_decode_only(self._sparse_attention_config, self._is_disagg)
+            else get_attention_workspace_bytes_per_token(
+                self._model_engine.model.model_config, self._mapping))
         workspace_is_chunked_prefill_bounded = True
         if w_bytes_per_token > 0:
             workspace_is_chunked_prefill_bounded = (

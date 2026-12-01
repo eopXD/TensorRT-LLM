@@ -25,7 +25,7 @@ from tensorrt_llm._torch.moe.fused_moe.moe_load_balancer import (
 )
 from tensorrt_llm._torch.nccl_window_tensor_scope import discard_nccl_window_tensor_outputs
 from tensorrt_llm._torch.pyexecutor.breakable_cuda_graph_runner import BreakableCUDAGraphRunner
-from tensorrt_llm._torch.pyexecutor.config_utils import is_decode_only
+from tensorrt_llm._torch.pyexecutor.config_utils import has_local_sparse_handoff, is_decode_only
 from tensorrt_llm._torch.pyexecutor.cuda_graph_runner import (
     CUDAGraphRunner,
     KeyType,
@@ -440,7 +440,7 @@ class DecoderCudaGraphs:
         if (
             self._inforward_split_warmed
             or self.mapping.has_cp_helix()
-            or is_decode_only(self.sparse_attention_config)
+            or is_decode_only(self.sparse_attention_config, self._config.is_disagg)
             or not self._plans_inforward_splits(resource_manager)
         ):
             return
@@ -646,6 +646,10 @@ class DecoderCudaGraphs:
             # A physically pruned context cache cannot become a decode
             # batch, including single-token synthetic prefill warmup rows.
             and getattr(kv_cache_manager, "context_swa_layer_limit", None) is None
+            # With sparse KV offload a prefilling request keeps its sparse history in
+            # device pages and reads the offload arena only once it decodes, so its
+            # final row runs the context path.
+            and not has_local_sparse_handoff(self.sparse_attention_config, self._config.is_disagg)
             and self.cuda_graph_runner.enabled
             and can_promote_spec_decode
             and not ced_enabled
@@ -1531,7 +1535,7 @@ class DecoderCudaGraphs:
             and not self._config.torch_compile_enabled
         ):
             return
-        if is_decode_only(self.sparse_attention_config):
+        if is_decode_only(self.sparse_attention_config, self._config.is_disagg):
             logger.warning(
                 "Skipping prefill CUDA graph capture: this worker serves "
                 "decode only and never runs a context batch."

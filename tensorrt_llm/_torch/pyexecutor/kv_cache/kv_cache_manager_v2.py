@@ -164,6 +164,7 @@ from .sparse_offload_memory import (
     HostHistoryReservations,
     plan_host_history_bytes,
     request_page_bytes,
+    size_shared_sparse_pool,
     solve_sparse_offload_capacity,
     sparse_arena_bytes,
     sparse_arena_shapes,
@@ -2486,6 +2487,9 @@ class KVCacheManagerV2(BaseResourceManager):
     # offload. Declared on the class so it is present even when an instance is
     # built without running __init__.
     _sparse_kv_offload: Optional[SparseKvCacheOffloadConfig] = None
+    # Whether a request prefills on this worker and then decodes from offloaded history.
+    # A subclass whose model supports that answers from the serving topology.
+    _sparse_local_handoff: bool = False
     # Query tokens a sparse member feeds one forward; one without speculative decoding.
     _sparse_queries_per_request: int = 1
     # A subclass whose sparse backend reads several query tokens per request
@@ -2520,6 +2524,8 @@ class KVCacheManagerV2(BaseResourceManager):
     # copy; 0 without offload.
     _sparse_batch_buffer_bytes: int = 0
     _sparse_batch_staging_bytes: int = 0
+    _shared_sparse_page_count: int = 0
+    _sparse_decode_pages_per_request: int = 0
     # The manager config offload is sized from, built once with a placeholder
     # device quota; None until offload sizing first asks for it.
     _offload_sizing_config: Optional[KVCacheManagerConfigPy] = None
@@ -3134,15 +3140,9 @@ class KVCacheManagerV2(BaseResourceManager):
         # With sparse KV cache offload, the sparse cache arenas and the buffers
         # sized for max_batch_size rows are allocated beside the pools, outside
         # the device tier's quota, so they come out of the device byte budget.
-        # A lease is held only while a cache is seated in the attention Batch, so
-        # the arena needs one per row rather than one per admitted sequence.
-        reserved_arena_bytes = self._get_sparse_arena_bytes(
-            kv_cache_config, tokens_per_block=tokens_per_block, max_leases=self.max_batch_size
-        )
         self._sparse_batch_buffer_bytes, self._sparse_batch_staging_bytes = (
             self._get_sparse_batch_buffer_bytes(kv_cache_config, tokens_per_block=tokens_per_block)
         )
-        reserved_bytes = reserved_arena_bytes + self._sparse_batch_buffer_bytes
         offload_error: Optional[ValueError] = None
         if (
             kv_cache_config.max_gpu_total_bytes is not None
@@ -3151,12 +3151,51 @@ class KVCacheManagerV2(BaseResourceManager):
             quota = int(kv_cache_config.max_gpu_total_bytes)
             logger.info(f"max_gpu_total_bytes is provided. New quota is {quota / (1 << 30)}GiB")
 
+        if self._sparse_local_handoff:
+            sizing = self._get_offload_sizing_config(
+                kv_cache_config, tokens_per_block=tokens_per_block
+            )
+            # The byte budget bounds this physical payload and the dense pools together.
+            # max_tokens alone bounds the latter via the normal token-to-quota conversion.
+            budget = None if quota == sys.maxsize else quota - self._sparse_batch_buffer_bytes
+            limit = min(self.max_seq_len, kv_cache_config.max_tokens or self.max_seq_len)
+            try:
+                self._shared_sparse_page_count, self._sparse_decode_pages_per_request = (
+                    size_shared_sparse_pool(
+                        sizing,
+                        max_batch_size=self.max_batch_size,
+                        max_prefill_tokens=limit + self.max_draft_len + self._kv_alloc_extra_tokens,
+                        typical_decode_tokens=min(
+                            limit, self._get_sparse_offload_seq_len(kv_cache_config)
+                        ),
+                        device_budget=budget,
+                        device_granularity=_gpu_alloc_granularity(quota),
+                    )
+                )
+            except ValueError as error:
+                offload_error = error
+            _raise_on_every_rank(offload_error, mapping, "Sizing shared sparse GPU pages")
+            if mapping.world_size > 1:
+                self._shared_sparse_page_count = int(
+                    Distributed.get(mapping).allreduce(
+                        self._shared_sparse_page_count, op=ReduceOp.MIN
+                    )
+                )
+
+        reserved_arena_bytes = self._get_sparse_arena_bytes(
+            kv_cache_config, tokens_per_block=tokens_per_block, max_leases=self.max_batch_size
+        )
+        reserved_bytes = reserved_arena_bytes + self._sparse_batch_buffer_bytes
         # The arenas and buffers sit beside the pools, so they come out of the device
         # memory budget. max_tokens below sizes the pools alone and does not pay for them.
         if reserved_bytes > 0 and quota < sys.maxsize:
+            payload = (
+                f"{self._shared_sparse_page_count} shared sparse GPU pages"
+                if self._shared_sparse_page_count
+                else f"{self.max_batch_size} sparse cache leases"
+            )
             reserved = (
-                f"{reserved_arena_bytes / (1 << 30):.2f}GiB of sparse cache arena for "
-                f"{self.max_batch_size} leases and "
+                f"{reserved_arena_bytes / (1 << 30):.2f}GiB for {payload} and "
                 f"{self._sparse_batch_buffer_bytes / (1 << 30):.2f}GiB of offload buffers for "
                 f"max_batch_size={self.max_batch_size}"
             )
@@ -3408,7 +3447,9 @@ class KVCacheManagerV2(BaseResourceManager):
             )
         config = self._add_mixed_precision_layers(config)
         config = self._lay_out_regions(config)
-        arena_bytes = sparse_arena_bytes(config, self.max_batch_size)
+        arena_bytes = sparse_arena_bytes(
+            config, self.max_batch_size, self._shared_sparse_page_count
+        )
         if arena_bytes > reserved_arena_bytes:
             raise RuntimeError(
                 f"The sparse cache arenas take {arena_bytes} bytes of device memory, but only "
@@ -3540,8 +3581,10 @@ class KVCacheManagerV2(BaseResourceManager):
         self._only_remote_below_gpu = self._can_evict and all(
             isinstance(tier, RemoteCacheTierConfig) for tier in config.cache_tiers[1:]
         )
-        if self._sparse_kv_offload is not None and (
-            not self._can_evict or self._only_remote_below_gpu
+        if (
+            self._sparse_kv_offload is not None
+            and not self._sparse_local_handoff
+            and (not self._can_evict or self._only_remote_below_gpu)
         ):
             logger.warning(
                 "Sparse KV cache offload runs without a host or disk cache tier: suspending a "
@@ -4918,9 +4961,11 @@ class KVCacheManagerV2(BaseResourceManager):
                 )
 
             if self._sparse_kv_offload is not None:
-                # A worker that offloads sparse history only decodes: every resident
-                # request is a generation request, and warmup runs no context batch.
-                # Size its step for the length offload is sized for, which is
+                # A worker that offloads sparse history only decodes, unless its
+                # requests prefill on it too: every resident request is a generation
+                # request, and warmup runs no context batch. One that also prefills
+                # holds a context request in its step below, like any other worker.
+                # Either sizes its step for the length offload is sized for, which is
                 # max_seq_len when avg_seq_len is not set.
                 typical_seq_len = self._get_sparse_offload_seq_len(kv_cache_config)
                 # Use the first token in the last ledger block: full-history pools
@@ -4941,7 +4986,7 @@ class KVCacheManagerV2(BaseResourceManager):
                     history_length=generation_history_length,
                     beam_width=beam_width,
                 )
-                if self._sparse_kv_offload is not None:
+                if self._sparse_kv_offload is not None and not self._sparse_local_handoff:
                     typical_step = BatchDesc([generation] * generation_request_capacity)
                 else:
                     context_capacity = (
@@ -5360,7 +5405,7 @@ class KVCacheManagerV2(BaseResourceManager):
         if self._sparse_kv_offload is None:
             return 0
         config = self._get_offload_sizing_config(kv_cache_config, tokens_per_block=tokens_per_block)
-        return sparse_arena_bytes(config, max_leases)
+        return sparse_arena_bytes(config, max_leases, self._shared_sparse_page_count)
 
     def _get_sparse_batch_buffer_bytes(
         self, kv_cache_config: KvCacheConfig, *, tokens_per_block: int
@@ -6611,6 +6656,11 @@ class KVCacheManagerV2(BaseResourceManager):
         # (e.g. CUDA graph warmup) don't exceed the GPU pool.
         if self._gpu_max_tokens is not None:
             clamped = min(clamped, self._gpu_max_tokens - extra_tokens)
+        if self._shared_sparse_page_count:
+            # The native bound counts dense slots. A prefill also needs the sparse
+            # GPU pages for its full history, beside one page per other sequence.
+            pages = max(0, self._shared_sparse_page_count - (batch_size - 1))
+            clamped = min(clamped, max(0, pages * self.tokens_per_block - extra_tokens))
         return clamped
 
     def get_num_free_blocks(self) -> int:
@@ -9125,7 +9175,7 @@ class KVCacheManagerV2(BaseResourceManager):
         # cannot recompute, so admission reserves each request's history through
         # its last token instead. A remote level alone counts as none: it retires
         # when its donor dies, and admitted requests could then exhaust the slots.
-        if not self._has_durable_tier_below_gpu:
+        if not self._has_durable_tier_below_gpu and not self._sparse_local_handoff:
             self._host_history_reservations = HostHistoryReservations(capacity_blocks)
         if not self.is_estimating_kv_cache:
             if self._host_tier_follows_history:
@@ -9200,6 +9250,21 @@ class KVCacheManagerV2(BaseResourceManager):
         host_bytes_per_request = sparse_history_bytes_per_block(config.layers) * ceil_div(
             num_tokens, self.tokens_per_block
         )
+        if self._shared_sparse_page_count:
+            dense_bytes = self.get_request_device_bytes(num_tokens)
+            dense_limit = self.impl.get_quota(GPU_LEVEL) // max(1, dense_bytes)
+            host_limit = self._get_host_backed_pool_bytes() // max(1, host_bytes_per_request)
+            decode_limit = self._shared_sparse_page_count // self._sparse_decode_pages_per_request
+            logger.info(
+                f"Aggregated sparse KV capacity for {num_tokens}-token decodes: at most "
+                f"{min(self.max_batch_size, dense_limit, host_limit, decode_limit)} requests "
+                f"({dense_limit} by dense GPU slots, {host_limit} by host history, "
+                f"{decode_limit} by sparse GPU pages, max_batch_size={self.max_batch_size}). "
+                f"The {self._shared_sparse_page_count} sparse GPU pages serve "
+                f"{self.tokens_per_block} prefill tokens each, or "
+                f"{self._sparse_decode_pages_per_request} pages per active decode."
+            )
+            return
         capacity = solve_sparse_offload_capacity(
             num_tokens=num_tokens,
             max_batch_size=self.max_batch_size,
@@ -9427,6 +9492,10 @@ class KVCacheManagerV2(BaseResourceManager):
         )
         return padded_tensor
 
+    def _reserve_dummy_pages(self, req: LlmRequest, cache: _KVCache) -> bool:
+        """Reserve model-specific GPU pages for a warmup or padding request."""
+        return True
+
     def add_dummy_requests(
         self,
         request_ids: List[int],
@@ -9652,6 +9721,9 @@ class KVCacheManagerV2(BaseResourceManager):
                         release_resources(req, free_draft_resources=True)
                         return None
 
+            if not self._reserve_dummy_pages(req, kv_cache):
+                release_resources(req, free_draft_resources=draft_kv_cache_manager is not None)
+                return None
             if use_mrope:
                 _populate_dummy_mrope_config(req, token_num, is_gen)
             requests.append(req)
@@ -10892,26 +10964,7 @@ class KVCacheManagerV2(BaseResourceManager):
                 self._resize_context_history(req, kv_cache, req.encoder_output_len)
                 kv_cache.enable_swa_scratch_reuse = False
                 continue
-            should_block_reuse = (
-                self.enable_block_reuse
-                and self._can_publish_block_reuse
-                and not req.is_dummy_request
-            )
-            is_all_reusable = self.block_reuse_policy == BlockReusePolicy.ALL_REUSABLE
-            # A chunk that ends at a branch point commits there. History has
-            # advanced only to the point, so its SWA window is still held.
-            is_branch_point = (
-                self._commit_branch_snapshots
-                and req.context_remaining_length > 0
-                and req.context_current_position in req.expect_snapshot_points
-            )
-            should_resize = not should_block_reuse or not is_all_reusable
-            should_commit = is_all_reusable or is_branch_point or req.context_remaining_length == 0
-
-            if should_resize:
-                self._resize_context_history(req, kv_cache, req.context_current_position)
-            if should_commit:
-                self.try_commit_blocks(req)
+            self._update_context_history(req, kv_cache)
             if req.context_remaining_length == 0:
                 if self.conversation_manager is not None:
                     self.conversation_manager.save_drop_plan(req, kv_cache)
@@ -10919,6 +10972,23 @@ class KVCacheManagerV2(BaseResourceManager):
                 # the context/generation boundary so generation uses normal KV
                 # pages before the first generation allocation.
                 kv_cache.enable_swa_scratch_reuse = False
+
+    def _update_context_history(self, req: LlmRequest, kv_cache: _KVCache) -> None:
+        should_block_reuse = (
+            self.enable_block_reuse and self._can_publish_block_reuse and not req.is_dummy_request
+        )
+        is_all_reusable = self.block_reuse_policy == BlockReusePolicy.ALL_REUSABLE
+        # A chunk that ends at a branch point commits there. History has
+        # advanced only to the point, so its SWA window is still held.
+        is_branch_point = (
+            self._commit_branch_snapshots
+            and req.context_remaining_length > 0
+            and req.context_current_position in req.expect_snapshot_points
+        )
+        if not should_block_reuse or not is_all_reusable:
+            self._resize_context_history(req, kv_cache, req.context_current_position)
+        if is_all_reusable or is_branch_point or req.context_remaining_length == 0:
+            self.try_commit_blocks(req)
 
     def _expected_prompt_length(self, req: LlmRequest) -> int:
         """Return the cached prompt length after which allocations count as generation."""

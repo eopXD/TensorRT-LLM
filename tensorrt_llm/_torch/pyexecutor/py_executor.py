@@ -101,7 +101,8 @@ from ..speculative.utils import get_static_draft_len, update_draft_len
 from .adp_iter_stats import ADPIterStatsBuffer
 from .benchmark_request_stages import (BenchmarkRequestStage,
                                        parse_benchmark_request_stages)
-from .config_utils import is_decode_only
+from .config_utils import (has_local_sparse_handoff, is_decode_only,
+                           is_disagg_enabled)
 from .connectors.kv_cache_connector import KvCacheConnectorManager
 from .connectors.kv_cache_layout import build_kv_cache_layout_v2
 from .cuda_graph_runner import ADPShapeAgreement
@@ -1055,8 +1056,15 @@ class PyExecutor:
         self.runtime_draft_len = (get_static_draft_len(model_engine.spec_config)
                                   if model_engine.is_spec_decode else 0)
         self.llm_args = self.model_engine.llm_args
-        self._decode_only = is_decode_only(
-            getattr(self.llm_args, "sparse_attention_config", None))
+        sparse_attention_config = getattr(self.llm_args,
+                                          "sparse_attention_config", None)
+        is_disagg = is_disagg_enabled(
+            getattr(self.llm_args, "cache_transceiver_config", None))
+        self._decode_only = is_decode_only(sparse_attention_config, is_disagg)
+        # An aggregated worker with sparse KV cache offload prefills a request
+        # and copies its sparse history to host memory before its first decode.
+        self._local_sparse_handoff = has_local_sparse_handoff(
+            sparse_attention_config, is_disagg)
         self._kv_connector_config = self.llm_args.kv_connector_config
         self.max_stats_len = self.llm_args.max_stats_len
         self.max_num_tokens = self.llm_args.max_num_tokens
@@ -2026,6 +2034,12 @@ class PyExecutor:
                 # A capacity-only connector has nothing for either rejection
                 # to protect.
                 if not capacity_only:
+                    if getattr(self, "_local_sparse_handoff", False):
+                        raise NotImplementedError(
+                            "Aggregated sparse KV offload cannot serve a KV connector that "
+                            "moves KV: its per-layer saves run before sparse prefill writes "
+                            "back to the host pages registered with the connector."
+                        )
                     self._reject_non_gpu_cache_tiers(self.kv_cache_manager)
                     self._reject_connector_prefix_without_block_reuse(
                         self.kv_cache_manager)
@@ -6122,6 +6136,58 @@ class PyExecutor:
             return self.dist.tp_allgather(local_status)
         return [local_status]
 
+    def _poll_sparse_handoffs(self) -> None:
+        """Release requests whose prompt has reached host memory to their first decode step.
+
+        On a worker that prefills with sparse KV cache offload on, a request that
+        finished its prefill waits in SPARSE_KV_HOST_BACKING_IN_PROGRESS for two
+        things. Its sparse history has to be copied to the host-backed buffers
+        that decode reads, and the host has to have taken up the sample of its
+        last prefill chunk, which holds its first token and any drafts. A rank
+        sees only its own copies, so the ranks that hold a request agree on the
+        ones ready everywhere and release them in the same iteration.
+        """
+        if not getattr(self, "_local_sparse_handoff", False):
+            return
+        waiting = [
+            request for request in self.active_requests if request.state ==
+            LlmRequestState.SPARSE_KV_HOST_BACKING_IN_PROGRESS
+        ]
+        if not waiting:
+            # Request states move alike on every rank that holds the request,
+            # so no rank enters the collective below when this one does not.
+            return
+        ready: List[int] = []
+        failed: List[int] = []
+        failure = None
+        for request in waiting:
+            if request.py_decoding_iter < 1:
+                continue
+            try:
+                if self.kv_cache_manager.sparse_handoff_ready(request):
+                    ready.append(request.py_request_id)
+            except RuntimeError as error:
+                failed.append(request.py_request_id)
+                failure = str(error)
+        if self.enable_attention_dp:
+            # Each request has one owning rank, which decides alone.
+            ready_ids, failed_ids = set(ready), set(failed)
+        else:
+            gathered = self._allgather_model_parallel_status((ready, failed))
+            ready_ids = set.intersection(*(set(ids) for ids, _ in gathered))
+            failed_ids = set().union(*(ids for _, ids in gathered))
+        failed_requests = []
+        for request in waiting:
+            if request.py_request_id in failed_ids:
+                failed_requests.append(request)
+            elif request.py_request_id in ready_ids:
+                request.state = LlmRequestState.GENERATION_IN_PROGRESS
+        if failed_requests:
+            self._handle_errors(
+                failure or
+                "Copying a request's sparse KV history to host memory failed on another rank",
+                requests=failed_requests)
+
     def _pp_ring_is_drained(self) -> bool:
         """Return whether no microbatch is queued or awaiting handling."""
         return (self.unhandled_batch_counter == 0
@@ -6195,6 +6261,7 @@ class PyExecutor:
         new_requests = self._cancel_waiting_disagg_requests(new_requests)
         self.disagg.prepare_context_schedulable(new_requests)
         self.disagg.poll_gen_transfers()
+        self._poll_sparse_handoffs()
         self._activate_completed_remote_tails()
         self.disagg.check_transfer_timeouts()
         # After the polls so a transfer that completed this iteration releases
@@ -12497,6 +12564,12 @@ class PyExecutor:
                 ):
                     request.set_exclude_last_generation_logits(False)
                     request.state = LlmRequestState.GENERATION_TO_COMPLETE
+                elif (getattr(self, "_local_sparse_handoff", False)
+                      and not request.is_dummy_request):
+                    # The request decodes from host-backed sparse history, which
+                    # its prompt has yet to reach. It waits outside the
+                    # schedulable states; _poll_sparse_handoffs releases it.
+                    request.state = LlmRequestState.SPARSE_KV_HOST_BACKING_IN_PROGRESS
                 else:
                     request.state = LlmRequestState.GENERATION_IN_PROGRESS
 

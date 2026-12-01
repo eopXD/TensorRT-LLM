@@ -4079,6 +4079,147 @@ def test_update_request_states_rejects_unsupported_cp_type_with_context_parallel
     with pytest.raises(NotImplementedError, match="Unsupported cp type ULYSSES"):
         PyExecutor._update_request_states(stub, Mock(context_requests=[]))
 
+
+def _prefilled_request(*, dummy: bool = False, completes_next: bool = False) -> Mock:
+    return Mock(
+        state=LlmRequestState.CONTEXT_INIT,
+        context_current_position=0,
+        context_chunk_size=8,
+        context_remaining_length=0,
+        py_mm_encoder_state=None,
+        is_dummy_request=dummy,
+        will_complete_next_iteration=Mock(return_value=completes_next),
+    )
+
+
+@pytest.mark.parametrize(
+    ("local_handoff", "dummy", "overlap", "completes_next", "expected"),
+    [
+        (False, False, True, False, LlmRequestState.GENERATION_IN_PROGRESS),
+        (True, False, True, False, LlmRequestState.SPARSE_KV_HOST_BACKING_IN_PROGRESS),
+        (True, False, False, False, LlmRequestState.SPARSE_KV_HOST_BACKING_IN_PROGRESS),
+        # A dummy is freed within its iteration, and a request whose first token is its
+        # last runs no decode step: neither has a history for decode to read.
+        (True, True, True, False, LlmRequestState.GENERATION_IN_PROGRESS),
+        (True, False, True, True, LlmRequestState.GENERATION_TO_COMPLETE),
+    ],
+    ids=["no_offload", "overlap", "no_overlap", "dummy", "last_token"],
+)
+def test_prefill_end_waits_for_host_backing_on_an_offloading_worker(
+    local_handoff: bool, dummy: bool, overlap: bool, completes_next: bool, expected
+) -> None:
+    request = _prefilled_request(dummy=dummy, completes_next=completes_next)
+    stub = Mock(
+        _local_sparse_handoff=local_handoff,
+        disable_overlap_scheduler=not overlap,
+        _is_kv_manager_v2=True,
+    )
+
+    PyExecutor._update_request_states_tp(stub, Mock(context_requests=[request]))
+
+    assert request.state == expected
+
+
+def _waiting_request(request_id: int, decoding_iter: int = 1) -> types.SimpleNamespace:
+    return types.SimpleNamespace(
+        py_request_id=request_id,
+        state=LlmRequestState.SPARSE_KV_HOST_BACKING_IN_PROGRESS,
+        py_decoding_iter=decoding_iter,
+    )
+
+
+def _make_sparse_handoff_stub(requests, backed, *, attention_dp: bool = False, peers=()) -> Mock:
+    stub = Mock(_local_sparse_handoff=True, enable_attention_dp=attention_dp)
+    stub.active_requests = list(requests)
+    stub.kv_cache_manager.sparse_handoff_ready.side_effect = lambda request: (
+        request.py_request_id in backed
+    )
+    stub._allgather_model_parallel_status.side_effect = lambda status: [status, *peers]
+    return stub
+
+
+@pytest.mark.parametrize(
+    ("sampled", "backed", "released"),
+    [(False, False, False), (True, False, False), (False, True, False), (True, True, True)],
+    ids=["neither", "sample_only", "backing_only", "both"],
+)
+def test_first_decode_waits_for_backing_and_prefill_sample(
+    sampled: bool, backed: bool, released: bool
+) -> None:
+    """The first decode step feeds the first token, so both have to be there."""
+    request = _waiting_request(7, decoding_iter=int(sampled))
+    other = types.SimpleNamespace(
+        py_request_id=8, state=LlmRequestState.GENERATION_IN_PROGRESS, py_decoding_iter=3
+    )
+    stub = _make_sparse_handoff_stub([request, other], backed={7} if backed else set())
+
+    PyExecutor._poll_sparse_handoffs(stub)
+
+    assert request.state == (
+        LlmRequestState.GENERATION_IN_PROGRESS
+        if released
+        else LlmRequestState.SPARSE_KV_HOST_BACKING_IN_PROGRESS
+    )
+    assert other.state == LlmRequestState.GENERATION_IN_PROGRESS
+    stub._handle_errors.assert_not_called()
+    # Asking again changes nothing once it is released.
+    PyExecutor._poll_sparse_handoffs(stub)
+    assert (request.state == LlmRequestState.GENERATION_IN_PROGRESS) is released
+
+
+def test_sparse_handoff_releases_what_every_rank_has_backed() -> None:
+    requests = [_waiting_request(1), _waiting_request(2), _waiting_request(3)]
+    # This rank has backed 1 and 2; its peer has backed 2 and 3.
+    stub = _make_sparse_handoff_stub(requests, backed={1, 2}, peers=[([2, 3], [])])
+
+    PyExecutor._poll_sparse_handoffs(stub)
+
+    assert [request.state for request in requests] == [
+        LlmRequestState.SPARSE_KV_HOST_BACKING_IN_PROGRESS,
+        LlmRequestState.GENERATION_IN_PROGRESS,
+        LlmRequestState.SPARSE_KV_HOST_BACKING_IN_PROGRESS,
+    ]
+    stub._allgather_model_parallel_status.assert_called_once_with(([1, 2], []))
+
+
+def test_sparse_handoff_fails_a_request_whose_copy_failed_on_any_rank() -> None:
+    requests = [_waiting_request(1), _waiting_request(2)]
+    stub = _make_sparse_handoff_stub(requests, backed={1, 2}, peers=[([1, 2], [2])])
+
+    PyExecutor._poll_sparse_handoffs(stub)
+
+    assert requests[0].state == LlmRequestState.GENERATION_IN_PROGRESS
+    assert requests[1].state == LlmRequestState.SPARSE_KV_HOST_BACKING_IN_PROGRESS
+    stub._handle_errors.assert_called_once()
+    assert stub._handle_errors.call_args.kwargs["requests"] == [requests[1]]
+
+    # A failure on this rank reaches the peers through the same exchange.
+    local = _make_sparse_handoff_stub([_waiting_request(4)], backed=set(), peers=[([4], [])])
+    local.kv_cache_manager.sparse_handoff_ready.side_effect = RuntimeError("copy failed")
+    PyExecutor._poll_sparse_handoffs(local)
+    local._allgather_model_parallel_status.assert_called_once_with(([], [4]))
+    assert local._handle_errors.call_args.args == ("copy failed",)
+
+
+def test_sparse_handoff_enters_a_collective_only_with_waiting_requests() -> None:
+    running = types.SimpleNamespace(
+        py_request_id=1, state=LlmRequestState.GENERATION_IN_PROGRESS, py_decoding_iter=2
+    )
+    stub = _make_sparse_handoff_stub([running], backed={1})
+    PyExecutor._poll_sparse_handoffs(stub)
+    stub._allgather_model_parallel_status.assert_not_called()
+
+    # Under attention DP each request has one owning rank, which decides alone.
+    request = _waiting_request(2)
+    alone = _make_sparse_handoff_stub([request], backed={2}, attention_dp=True)
+    PyExecutor._poll_sparse_handoffs(alone)
+    alone._allgather_model_parallel_status.assert_not_called()
+    assert request.state == LlmRequestState.GENERATION_IN_PROGRESS
+
+    off = Mock(_local_sparse_handoff=False)
+    PyExecutor._poll_sparse_handoffs(off)
+    off.kv_cache_manager.sparse_handoff_ready.assert_not_called()
+
     stub._update_request_states_tp.assert_not_called()
 
 

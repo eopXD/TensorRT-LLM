@@ -14,6 +14,7 @@
 # limitations under the License.
 
 from dataclasses import replace
+from math import ceil
 
 import pytest
 
@@ -25,6 +26,7 @@ from tensorrt_llm._torch.pyexecutor.kv_cache.sparse_offload_memory import (
     life_cycle_pages,
     plan_host_history_bytes,
     request_page_bytes,
+    size_shared_sparse_pool,
     solve_sparse_offload_capacity,
     sparse_arena_bytes,
     sparse_arena_shapes,
@@ -284,6 +286,41 @@ def test_arena_follows_the_batch_rows() -> None:
     assert shape == V4_FLASH_ARENA
     assert shape.lease_bytes == 7_273_856
     assert sparse_arena_bytes(config, 513) == shape.arena_bytes(513)
+
+
+@pytest.mark.cpu_only
+def test_shared_pages_replace_the_decode_payload_and_keep_every_rows_page_map() -> None:
+    config = _config([_sparse_layer(0)], [])
+    (shape,) = sparse_arena_shapes(config.layers, tokens_per_block=TOKENS_PER_BLOCK)
+    # The two pools have 32 units per page and four extra pages of over-read padding each.
+    pages = 80
+    rows = 4
+    expected = sum((pages + 4) * size for size in shape.cell_bytes)
+    expected += 3 * 256 + rows * shape.lease_metadata_bytes
+    expected += rows * shape.cells_per_buffer * 4
+    assert sparse_arena_bytes(config, rows, shared_pages=pages) == expected
+
+
+@pytest.mark.cpu_only
+def test_shared_pool_sizing_preserves_dense_capacity_for_the_same_mixed_batch() -> None:
+    config = _config([_sparse_layer(0)], [])
+    options = dict(
+        max_batch_size=4,
+        max_prefill_tokens=64 * TOKENS_PER_BLOCK,
+        typical_decode_tokens=16 * TOKENS_PER_BLOCK,
+        device_granularity=1,
+    )
+    assert size_shared_sparse_pool(config, device_budget=None, **options) == (64 + 3 * 33, 33)
+
+    def budget(decodes: int) -> int:
+        pages = 64 + decodes * 33
+        dense = ceil((64 + decodes * 16) / config.max_util_for_resume) * (32 * 68)
+        return dense + sparse_arena_bytes(config, 4, shared_pages=pages)
+
+    assert size_shared_sparse_pool(config, device_budget=budget(2), **options) == (130, 33)
+    assert size_shared_sparse_pool(config, device_budget=budget(2) - 1, **options) == (97, 33)
+    with pytest.raises(ValueError, match="one 8192-token prefill"):
+        size_shared_sparse_pool(config, device_budget=budget(0) - 1, **options)
 
 
 @pytest.mark.cpu_only

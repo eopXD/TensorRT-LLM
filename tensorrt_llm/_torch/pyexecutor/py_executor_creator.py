@@ -64,7 +64,9 @@ from ._util import (KvCacheCreator, _adjust_torch_mem_fraction,
                     create_py_executor_instance, create_py_executor_resources,
                     instantiate_sampler, is_agg_helix, is_disagg_enabled,
                     is_mla)
-from .config_utils import (is_decode_only, is_hybrid_linear, is_minimax_m3,
+from .config_utils import (check_local_sparse_handoff_supported,
+                           has_local_sparse_handoff, is_decode_only,
+                           is_hybrid_linear, is_minimax_m3,
                            resolve_cache_transceiver_config,
                            uses_fp4_mla_attention, uses_vswa_kv_cache_layout)
 from .connectors.kv_cache_connector import KvCacheConnectorManager
@@ -902,13 +904,9 @@ def _create_py_executor(
     enable_sleep = sleep_config is not None
 
     cache_transceiver_config = llm_args.cache_transceiver_config
-    if (is_decode_only(llm_args.sparse_attention_config)
-            and not is_disagg_enabled(cache_transceiver_config)):
-        raise NotImplementedError(
-            "Sparse KV cache offload runs only on disaggregated generation "
-            "servers: it admits one input token per request per step, so it "
-            "cannot serve context requests. Set cache_transceiver_config, or "
-            "disable sparse_attention_config.enable_kv_cache_offload.")
+    check_local_sparse_handoff_supported(
+        llm_args.sparse_attention_config,
+        is_disagg_enabled(cache_transceiver_config))
     if is_agg_helix(mapping, cache_transceiver_config):
         _validate_agg_helix_args(llm_args)
 
@@ -933,8 +931,14 @@ def _create_py_executor(
         # target KV cache.
         is_m3_eagle3 = (is_minimax_m3(m3_sparse_config)
                         and spec_config.spec_dec_mode.is_eagle3_one_model())
+        # The draft layers use the same prefill pages, decode lease and accepted
+        # history watermark as the target during local sparse handoff.
+        local_sparse_mtp = (spec_config.spec_dec_mode.is_mtp_eagle_one_model()
+                            and has_local_sparse_handoff(
+                                llm_args.sparse_attention_config,
+                                is_disagg_enabled(cache_transceiver_config)))
         if ((cache_transceiver_config is not None and not is_standalone_drafter)
-                or is_m3_eagle3):
+                or is_m3_eagle3 or local_sparse_mtp):
             spec_config._allow_separate_draft_kv_cache = False
         # The triton reference backend runs multi-token verify through its
         # prefill builder, which cannot be CUDA-graph captured.
@@ -1424,7 +1428,9 @@ def _create_py_executor(
     # Get draft config for one-engine speculative decoding if available
     draft_config = getattr(model_engine.model, 'draft_config', None)
 
-    if not skip_est and is_decode_only(sparse_attention_config):
+    if not skip_est and is_decode_only(
+            sparse_attention_config,
+            is_disagg_enabled(cache_transceiver_config)):
         # The estimation dry run prefills dummy prompts, which a
         # decode-only worker cannot execute. Size the KV cache from free
         # memory instead, as with TRTLLM_SKIP_KV_CACHE_ESTIMATION=1.

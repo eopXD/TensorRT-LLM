@@ -39,7 +39,13 @@ from tensorrt_llm._torch.attention.backends.vanilla import VanillaAttention
 from tensorrt_llm._torch.custom_ops.torch_custom_ops import MXFP8GemmRunner
 from tensorrt_llm._torch.models.modeling_utils import remove_weights
 from tensorrt_llm._torch.modules.linear import MXFP8LinearMethod
-from tensorrt_llm._torch.pyexecutor.config_utils import is_decode_only
+from tensorrt_llm._torch.pyexecutor import config_utils
+from tensorrt_llm._torch.pyexecutor.config_utils import (
+    check_local_sparse_handoff_supported,
+    has_local_sparse_handoff,
+    is_decode_only,
+    uses_sparse_kv_offload,
+)
 from tensorrt_llm._torch.pyexecutor.engine.model_call import ModelCaller
 from tensorrt_llm._torch.pyexecutor.engine.runners.decoder import DecoderRunner
 from tensorrt_llm._torch.pyexecutor.engine.runners.decoder import warmup as warmup_module
@@ -2084,8 +2090,28 @@ class _OffloadingSparseAttentionConfig(BaseSparseAttentionConfig):
     ],
     ids=["none", "dsa", "dsv4", "dsv4_offload", "any_offload"],
 )
-def test_only_kv_cache_offload_makes_a_worker_decode_only(config, expected: bool) -> None:
-    assert is_decode_only(config) is expected
+def test_kv_cache_offload_makes_a_disaggregated_worker_decode_only(config, expected: bool) -> None:
+    # Offload decides where the sparse history lives. Whether the worker also prefills
+    # follows from its topology: only a disaggregated generation worker never does.
+    assert uses_sparse_kv_offload(config) is expected
+    assert is_decode_only(config, is_disagg=True) is expected
+    assert is_decode_only(config, is_disagg=False) is False
+    assert has_local_sparse_handoff(config, is_disagg=False) is expected
+    assert has_local_sparse_handoff(config, is_disagg=True) is False
+
+
+@pytest.mark.cpu_only
+def test_aggregated_offload_is_refused_until_its_algorithm_supports_it(monkeypatch) -> None:
+    config = _OffloadingSparseAttentionConfig()
+    # A generation worker, and a worker without offload, are not the handoff's concern.
+    check_local_sparse_handoff_supported(config, is_disagg=True)
+    check_local_sparse_handoff_supported(DeepSeekSparseAttentionConfig(), is_disagg=False)
+    with pytest.raises(NotImplementedError, match="offloading is not supported yet"):
+        check_local_sparse_handoff_supported(config, is_disagg=False)
+    monkeypatch.setattr(
+        config_utils, "AGGREGATED_SPARSE_OFFLOAD_ALGORITHMS", frozenset({"offloading"})
+    )
+    check_local_sparse_handoff_supported(config, is_disagg=False)
 
 
 @pytest.mark.cpu_only
@@ -2120,6 +2146,7 @@ def test_decode_only_skips_prefill_cuda_graph_capture() -> None:
             prefill_cuda_graph_backend=PrefillCudaGraphBackend.BREAKABLE,
             torch_compile_enabled=True,
             prefill_cuda_graph_num_tokens=[16],
+            is_disagg=True,
         ),
         sparse_attention_config=_OffloadingSparseAttentionConfig(),
         _dummy_requests=SimpleNamespace(create_warmup_request=Mock()),
@@ -2161,7 +2188,7 @@ def _fmha_prewarm_owner(modules: list, pp_size: int, tp_size: int = 1) -> Simple
         model=torch.nn.ModuleList(modules),
         mapping=SimpleNamespace(pp_size=pp_size, tp_size=tp_size, has_cp_helix=lambda: False),
         dist=Mock(),
-        _config=SimpleNamespace(dtype=torch.bfloat16),
+        _config=SimpleNamespace(dtype=torch.bfloat16, is_disagg=False),
         sparse_attention_config=None,
     )
 

@@ -482,7 +482,9 @@ class DecoderWarmup:
         # pure-generation shapes only. Aggregated Helix ranks prefill too. All
         # follow from the configuration, so every rank takes the same branch.
         disagg_helix = self.mapping.has_cp_helix() and self._config.is_disagg
-        generation_only = disagg_helix or is_decode_only(self.sparse_attention_config)
+        generation_only = disagg_helix or is_decode_only(
+            self.sparse_attention_config, self._config.is_disagg
+        )
         # A capturable guided decoder rules out the general warmup's generation
         # requests only: the autotuner below runs its context step with the
         # decoder installed. Run the context requests anyway, so that the
@@ -819,7 +821,7 @@ class DecoderWarmup:
                 getattr(kv_cache_manager, "trtllm_gen_extra_tokens_per_block", ())
             ),
             context=not self.mapping.has_cp_helix()
-            and not is_decode_only(self.sparse_attention_config),
+            and not is_decode_only(self.sparse_attention_config, self._config.is_disagg),
             generation=not is_context_only_kv_cache(kv_cache_manager),
             helix=self.mapping.has_cp_helix(),
         )

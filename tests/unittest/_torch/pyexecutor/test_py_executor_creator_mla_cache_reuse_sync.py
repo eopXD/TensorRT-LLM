@@ -875,7 +875,9 @@ def test_decode_only_worker_skips_kv_cache_estimation(monkeypatch, decode_only):
             skip_est_args.append(kwargs["skip_est"])
 
     monkeypatch.delenv("TRTLLM_SKIP_KV_CACHE_ESTIMATION", raising=False)
-    monkeypatch.setattr(py_executor_creator, "is_decode_only", lambda config: decode_only)
+    monkeypatch.setattr(
+        py_executor_creator, "is_decode_only", lambda config, is_disagg: decode_only
+    )
     _run_create_py_executor(
         monkeypatch,
         sm_version=100,

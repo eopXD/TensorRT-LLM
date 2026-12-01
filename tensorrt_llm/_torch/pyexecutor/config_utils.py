@@ -466,16 +466,63 @@ def is_minimax_m3(sparse_attention_config):
     return sparse_attention_config is not None and sparse_attention_config.algorithm == "minimax_m3"
 
 
-def is_decode_only(
-        sparse_attention_config: Optional[SparseAttentionConfig]) -> bool:
-    """True when the sparse attention config restricts the worker to decode.
+def is_disagg_enabled(cache_transceiver_config) -> bool:
+    """Whether this executor participates in disaggregated serving."""
+    return (cache_transceiver_config is not None
+            and cache_transceiver_config.backend is not None)
 
-    Sparse KV cache offload keeps attention history in host memory and admits
-    one query token per request per step, so an offloading worker serves the
-    decode phase of disaggregated serving and never runs a context batch.
-    """
+
+# Sparse attention algorithms whose backends serve prefill and decode in one
+# worker with KV cache offload on. The others offload on a disaggregated
+# generation worker only.
+AGGREGATED_SPARSE_OFFLOAD_ALGORITHMS: frozenset[str] = frozenset()
+
+
+def uses_sparse_kv_offload(
+        sparse_attention_config: Optional[SparseAttentionConfig]) -> bool:
+    """True when the sparse attention config keeps attention history in host memory."""
     return (sparse_attention_config is not None and
             sparse_attention_config.get_kv_cache_offload_config() is not None)
+
+
+def is_decode_only(sparse_attention_config: Optional[SparseAttentionConfig],
+                   is_disagg: bool) -> bool:
+    """True when the worker serves the decode phase only.
+
+    Sparse KV cache offload on a disaggregated generation worker: the prompt KV
+    arrives by transfer into host memory, so the worker admits requests at the
+    decode phase and never runs a context batch.
+    """
+    return is_disagg and uses_sparse_kv_offload(sparse_attention_config)
+
+
+def has_local_sparse_handoff(
+        sparse_attention_config: Optional[SparseAttentionConfig],
+        is_disagg: bool) -> bool:
+    """True when the worker prefills a request and decodes it from host memory.
+
+    Sparse KV cache offload on an aggregated worker: a request prefills in
+    device pages, and its sparse history is copied to host memory before its
+    first decode step.
+    """
+    return not is_disagg and uses_sparse_kv_offload(sparse_attention_config)
+
+
+def check_local_sparse_handoff_supported(
+        sparse_attention_config: Optional[SparseAttentionConfig],
+        is_disagg: bool) -> None:
+    """Raise when KV cache offload is on for an aggregated worker whose algorithm cannot prefill with it."""
+    if not has_local_sparse_handoff(sparse_attention_config, is_disagg):
+        return
+    algorithm = sparse_attention_config.algorithm
+    if algorithm in AGGREGATED_SPARSE_OFFLOAD_ALGORITHMS:
+        return
+    supported = ", ".join(sorted(AGGREGATED_SPARSE_OFFLOAD_ALGORITHMS))
+    raise NotImplementedError(
+        "Sparse KV cache offload on an aggregated worker is implemented for "
+        f"{supported} so far; {algorithm} is not supported yet. Set "
+        "cache_transceiver_config to serve it from a disaggregated generation "
+        "worker, or disable sparse_attention_config.enable_kv_cache_offload.")
 
 
 def is_qwen3_next(config):

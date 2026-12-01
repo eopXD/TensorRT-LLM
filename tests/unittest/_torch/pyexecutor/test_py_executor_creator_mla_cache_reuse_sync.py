@@ -31,7 +31,9 @@ from tensorrt_llm._torch.pyexecutor.resource_manager import ResourceManagerType
 from tensorrt_llm.llmapi.llm_args import (
     CacheTransceiverConfig,
     ContextChunkingPolicy,
+    DeepSeekSparseAttentionConfig,
     ExecutorMemoryType,
+    MTPDecodingConfig,
 )
 from tensorrt_llm.models.modeling_utils import QuantConfig
 from tensorrt_llm.quantization import QuantAlgo
@@ -284,6 +286,7 @@ def _run_create_py_executor(
     ctx_chunk_configs: list | None = None,
     kv_cache_creator_cls: type[_DummyKvCacheCreator] = _DummyKvCacheCreator,
     is_mla_model: bool = True,
+    tp_size: int = 1,
 ) -> tuple[bool, bool, bool]:
     """Execute create_py_executor with mocked dependencies and return MLA runtime flags.
 
@@ -316,7 +319,7 @@ def _run_create_py_executor(
     llm_args.enable_chunked_prefill = enable_chunked_prefill
     fake_mapping = SimpleNamespace(
         rank=0,
-        tp_size=1,
+        tp_size=tp_size,
         pp_size=1,
         has_pp=lambda: False,
         has_cp_helix=lambda: False,
@@ -417,6 +420,39 @@ def _run_create_py_executor(
         py_executor.model_engine.attn_runtime_features.cache_reuse,
         py_executor.model_engine.attn_runtime_features.chunked_prefill,
     )
+
+
+@pytest.mark.parametrize("offload", [False, True])
+def test_glm_mtp_cache_ownership_at_model_construction(
+    monkeypatch: pytest.MonkeyPatch, offload: bool
+) -> None:
+    """Target and draft must use the same local offload allocation before model loading."""
+    args = _make_llm_args()
+    args.speculative_config = MTPDecodingConfig(max_draft_len=2)
+    args.sparse_attention_config = DeepSeekSparseAttentionConfig(
+        enable_kv_cache_offload=offload, index_topk=2048
+    )
+    args.disable_overlap_scheduler = False
+    monkeypatch.setattr(sys.modules[__name__], "_make_llm_args", lambda: args)
+
+    class ModelConstructionReached(Exception):
+        pass
+
+    def check_ownership(**kwargs):
+        assert py_executor_creator.should_use_separate_draft_kv_cache(args.speculative_config) is (
+            not offload
+        )
+        raise ModelConstructionReached
+
+    monkeypatch.setattr(sys.modules[__name__], "_DummyModelEngine", check_ownership)
+    with pytest.raises(ModelConstructionReached):
+        _run_create_py_executor(
+            monkeypatch,
+            sm_version=100,
+            kv_cache_quant_algo=QuantAlgo.FP8,
+            sparse_algorithm="dsa",
+            tp_size=4,
+        )
 
 
 @pytest.mark.parametrize("requires_encoder_features", [False, True])

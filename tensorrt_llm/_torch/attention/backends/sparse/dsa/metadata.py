@@ -423,8 +423,13 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
         self.sparse_offload_fetch_pending: Optional[int] = None
         self.sparse_offload_next_shared_layer: dict[int, int] = {}
         self.sparse_offload_queries_per_request = 1
+        # Whether a step may hold prefill requests, which keep their latent in its device
+        # pages, and how many of the step's leading requests do so.
+        self.sparse_offload_runs_prefill = False
+        self.sparse_image_seqs = 0
         if not self._offloads_dsa_latent():
             return
+        self.sparse_offload_runs_prefill = self.kv_cache_manager._sparse_local_handoff
         if self.enable_ragged_verification:
             raise NotImplementedError(
                 "DSA KV cache offload does not support ragged speculative verification"
@@ -489,9 +494,10 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
     def _validate_dsa_sparse_offload_batch(self) -> None:
         """Reject batches offload cannot run, on the host before any model writes.
 
-        An offloading worker only decodes. A request feeds a forward one query
-        token, or with speculative decoding its sampled token and drafts, at most
-        ``sparse_offload_queries_per_request`` of them.
+        A decode request feeds a forward one query token, or with speculative decoding
+        its sampled token and drafts, at most ``sparse_offload_queries_per_request`` of
+        them. Prefill requests are refused unless the worker keeps the latent's device
+        pages for them.
         """
         self.sparse_offload_state.prepared = False
         validate_sparse_offload_batch(
@@ -499,7 +505,14 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
             self.seq_lens,
             self.seq_lens_kv,
             queries_per_request=self.sparse_offload_state.queries_per_request,
+            runs_prefill=self.sparse_offload_runs_prefill,
         )
+
+    def _sparse_arena_request_ids(self) -> List[int]:
+        """The step's decode requests, which hold the sparse Batch's rows."""
+        if self.sparse_offload_runs_prefill:
+            return self.request_ids[self.num_contexts :]
+        return self.request_ids
 
     def _has_mixed_precision_staging(self) -> bool:
         # No staging: attention reads the gather's FP8 scratch.
@@ -509,7 +522,8 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
         self._validate_ragged_verification()
         if self.sparse_offload_state is not None:
             self._validate_dsa_sparse_offload_batch()
-            self.kv_cache_manager.prepare_sparse_batch(self.request_ids)
+            self.sparse_image_seqs = self.num_contexts if self.sparse_offload_runs_prefill else 0
+            self.kv_cache_manager.prepare_sparse_batch(self._sparse_arena_request_ids())
         super().prepare()
         self._invalidate_pool_view_cache()
 
@@ -551,9 +565,12 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
         Indexer.prepare(metadata=self)
 
         if self.sparse_offload_state is not None:
-            self.kv_cache_manager.prepare_sparse_offload(
-                self.sparse_offload_state, self.request_ids, beam_width=self.beam_width
-            )
+            arena_request_ids = self._sparse_arena_request_ids()
+            # A step of prefill requests alone publishes no Batch and reads no arena.
+            if arena_request_ids or not self.sparse_offload_runs_prefill:
+                self.kv_cache_manager.prepare_sparse_offload(
+                    self.sparse_offload_state, arena_request_ids, beam_width=self.beam_width
+                )
 
     def _prepare_device_window_kv_lens(self, kv_lens: torch.Tensor) -> torch.Tensor:
         """Bound host-side KV extents until device-selected windows are installed."""
@@ -2228,6 +2245,18 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
             return
         # Keep physical slots for the primary-pool TopK conversion below.
         pool_indices = self._update_indexer_k_cache_block_offsets()
+
+        if self.sparse_offload_runs_prefill:
+            # The indexer reads the dense K pool. Its canonical block numbers can
+            # differ from the sparse pages the same context uses for MLA.
+            blocks = self.kv_cache_block_offsets[0, : self.num_seqs, 0]
+            torch.div(
+                blocks,
+                self.kv_cache_manager.num_local_layers,
+                rounding_mode="floor",
+                out=self.block_table[: self.num_seqs, : blocks.shape[1]],
+            )
+            return
 
         # Build block_table for topk_indices conversion (actual block allocation)
         cached_token_lens = torch.tensor(

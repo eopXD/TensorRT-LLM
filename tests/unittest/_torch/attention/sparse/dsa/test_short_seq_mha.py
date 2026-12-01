@@ -44,10 +44,10 @@ from tensorrt_llm._torch.attention.backends.utils import get_attention_backend
 from tensorrt_llm._torch.attention.mla import MLA
 from tensorrt_llm._torch.metadata import KVCacheParams
 from tensorrt_llm._torch.model_config import ModelConfig
-from tensorrt_llm._utils import get_sm_version, str_dtype_to_binding, torch_dtype_to_str
-from tensorrt_llm.bindings.executor import KvCacheConfig
+from tensorrt_llm._utils import get_sm_version, is_sm_100f, str_dtype_to_binding, torch_dtype_to_str
+from tensorrt_llm.bindings.executor import KvCacheConfig as NativeKvCacheConfig
 from tensorrt_llm.functional import PositionEmbeddingType, RopeEmbeddingUtils
-from tensorrt_llm.llmapi.llm_args import DeepSeekSparseAttentionConfig
+from tensorrt_llm.llmapi.llm_args import DeepSeekSparseAttentionConfig, KvCacheConfig
 from tensorrt_llm.mapping import Mapping
 
 # DSACacheManager creates background ThreadPoolExecutor threads.
@@ -218,13 +218,15 @@ def _compute_softmax_scale(rope_config):
     return 1.0 / (math.sqrt(QK_HEAD_DIM) * q_scaling)
 
 
-def _build_mla(rope_config, device, threshold):
+def _build_mla(rope_config, device, threshold, *, offload=False):
     """Build an MLA module with DSA config and the given threshold."""
     mapping = Mapping(world_size=1, tp_size=1, rank=0)
     sparse_config = DeepSeekSparseAttentionConfig(
         index_n_heads=64,
         index_head_dim=128,
-        index_topk=TOPK_TOKENS,
+        index_topk=64 if offload else TOPK_TOKENS,
+        enable_kv_cache_offload=offload,
+        kv_cache_offload_config={"host_history_size": 1 << 27} if offload else {},
     )
     pretrained_config = SimpleNamespace(rms_norm_eps=1e-6)
     model_config = ModelConfig(
@@ -313,7 +315,7 @@ def _init_mla_weights(mla):
 def _build_kv_cache_manager(mapping, sparse_config, model_config, seq_lens, device):
     """Build a DSACacheManager for the given batch."""
     kv_cache_manager = DSACacheManager(
-        KvCacheConfig(max_tokens=16384, enable_block_reuse=False),
+        NativeKvCacheConfig(max_tokens=16384, enable_block_reuse=False),
         tensorrt_llm.bindings.internal.batch_manager.CacheType.SELFKONLY,
         num_layers=NUM_LAYERS,
         num_kv_heads=1,
@@ -670,3 +672,89 @@ def test_chunked_context_rejects_when_kv_exceeds_threshold():
     assert should_use_short_mha(mla, meta_c2, pos_c2)
 
     kv_mgr.shutdown()
+
+
+@pytest.mark.skipif(not is_sm_100f(), reason="DSA sparse offload requires SM100-family hardware")
+@torch.inference_mode()
+def test_aggregated_sparse_prefill_short_mha_partial_prefix():
+    """Short MHA reads a cached partial page and stores indexer keys for later sparse decode."""
+    from tensorrt_llm._torch.attention.backends.sparse.dsa import DSACacheManagerV2
+    from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest
+    from tensorrt_llm.bindings import SamplingConfig
+
+    device = torch.device("cuda")
+    torch.manual_seed(42)
+    rope = _make_rope_config()
+    prefix, total = TOKENS_PER_BLOCK - 3, TOKENS_PER_BLOCK + 2
+    mla, mapping, config, model_config = _build_mla(rope, device, total, offload=True)
+    _init_mla_weights(mla)
+    cls = _attention_cls_for_sparse_config(config, model_config)
+    manager = DSACacheManagerV2(
+        KvCacheConfig(max_tokens=16384, enable_block_reuse=False, host_cache_size=0),
+        tensorrt_llm.bindings.internal.batch_manager.CacheType.SELFKONLY,
+        num_layers=1,
+        num_kv_heads=1,
+        head_dim=KV_LORA_RANK + QK_ROPE_HEAD_DIM,
+        tokens_per_block=TOKENS_PER_BLOCK,
+        max_seq_len=total + TOKENS_PER_BLOCK,
+        max_batch_size=1,
+        mapping=mapping,
+        dtype=str_dtype_to_binding("bfloat16"),
+        sparse_attention_config=config,
+        pretrained_config=model_config.pretrained_config,
+        is_disagg=False,
+    )
+    req = LlmRequest(
+        request_id=0,
+        max_new_tokens=3,
+        input_tokens=list(range(total)),
+        sampling_config=SamplingConfig(),
+        is_streaming=False,
+    )
+    try:
+        q, compressed, k_pe, latent, pos = _make_inputs([total], device)
+        qr = torch.randn(total, Q_LORA_RANK, device=device, dtype=q.dtype)
+        hidden = torch.randn(total, HIDDEN_SIZE, device=device, dtype=q.dtype)
+        scheduled = SimpleNamespace(context_requests=[req], generation_requests=[])
+        for start, end in [(0, prefix), (prefix, total)]:
+            assert manager.prepare_context(req)
+            assert manager.resize_context(req, end - start)
+            manager.prepare_resources(scheduled)
+            metadata = _make_metadata(
+                cls, [end - start], manager, mapping, config, cached_per_seq=[start]
+            )
+            assert should_use_short_mha(mla, metadata, pos[start:end])
+            projections = list(
+                mla.mqa.indexer.pre_indexer_proj(qr[start:end], hidden[start:end], pos[start:end])
+            )
+            output = _run_forward(
+                mla,
+                q[start:end],
+                compressed[start:end],
+                k_pe[start:end],
+                latent[start:end],
+                pos[start:end],
+                metadata,
+                projections,
+            )
+            keys = manager.get_indexer_k_cache_buffers(0).view(-1)
+            key_rows = metadata.slot_mapping_fp8[: end - start].long()
+            torch.testing.assert_close(
+                keys[key_rows],
+                projections[1].contiguous().view(torch.uint8).reshape(end - start, -1)[:, 0],
+            )
+            req.context_current_position = end
+            manager.update_context_resources(scheduled)
+        expected = _reference_attention(
+            q,
+            compressed,
+            k_pe,
+            mla.kv_b_proj.weight.data,
+            _make_rope_cos_sin(rope, device),
+            [total],
+            _compute_softmax_scale(rope),
+        )
+        torch.testing.assert_close(output, expected[prefix:], rtol=0.05, atol=0.05)
+    finally:
+        torch.cuda.synchronize()
+        manager.shutdown()

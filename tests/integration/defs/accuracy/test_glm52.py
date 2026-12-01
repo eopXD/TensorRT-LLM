@@ -100,6 +100,116 @@ class TestGLM52NVFP4(LlmapiAccuracyTestHarness):
     MODEL_NAME = "zai-org/GLM-5.2"
     MODEL_PATH = f"{llm_models_root()}/GLM-5.2-NVFP4"
 
+    @pytest.mark.timeout(2400)
+    @skip_pre_blackwell
+    @pytest.mark.skip_less_mpi_world_size(4)
+    def test_aggregated_sparse_offload_mtp(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Compare greedy continuations and restore a prefix extending into generated tokens."""
+        for key in (
+            "FORCE_ATTENTION_KERNEL_DETERMINISTIC",
+            "FORCE_MOE_KERNEL_DETERMINISTIC",
+            "FORCE_ALL_REDUCE_DETERMINISTIC",
+        ):
+            monkeypatch.setenv(key, "1")
+        monkeypatch.setenv("CUBLAS_WORKSPACE_CONFIG", ":4096:8")
+        block_size = 128
+        # MTP2 verifies three queries with top-K 2048. Even disjoint selections fit in the
+        # configured cache, while the prompt needs more pages than that cache holds.
+        prompt_len = 8192
+        output_len = block_size + 8
+        results = {}
+        for offload in (True, False):
+            with LLM(
+                self.MODEL_PATH,
+                tensor_parallel_size=4,
+                moe_expert_parallel_size=4,
+                enable_attention_dp=False,
+                disable_overlap_scheduler=False,
+                enable_chunked_prefill=True,
+                max_batch_size=2,
+                max_num_tokens=2048,
+                max_seq_len=prompt_len + 2 * block_size,
+                cuda_graph_config=None,
+                enable_autotuner=False,
+                enable_iter_perf_stats=True,
+                max_stats_len=-1,
+                kv_cache_config=KvCacheConfig(
+                    dtype="fp8",
+                    max_gpu_total_bytes=4 << 30,
+                    host_cache_size=0,
+                    tokens_per_block=block_size,
+                    enable_block_reuse=True,
+                    use_kv_cache_manager_v2=True,
+                    block_reuse_config={"policy": "all_reusable"},
+                    fp8_context_mla_kv_len_cap=prompt_len + 2 * block_size,
+                ),
+                sparse_attention_config=DeepSeekSparseAttentionConfig(
+                    enable_kv_cache_offload=offload,
+                    kv_cache_offload_config=(
+                        {"gpu_cache_factor": 3.0, "host_history_size": 2 << 30} if offload else {}
+                    ),
+                    index_topk=2048,
+                    enable_heuristic_topk=True,
+                    use_self_sampling_topk=True,
+                    gvr_deterministic_topk=True,
+                ),
+                moe_config=MoeConfig(
+                    tactic=cutedsl_grouped_gemm_moe_tactic(fused_finalize=False),
+                    disable_finalize_fusion=True,
+                ),
+                speculative_config=MTPDecodingConfig(max_draft_len=2),
+                return_perf_metrics=True,
+            ) as llm:
+                words = llm.tokenizer.encode(
+                    "One two three four five six seven eight nine ten. Repeat the sequence. "
+                )
+                prompt = (words * (prompt_len // len(words) + 1))[:prompt_len]
+                sampling = SamplingParams(
+                    max_tokens=output_len, temperature=0, end_id=-1, return_perf_metrics=True
+                )
+                cold = llm.generate([prompt], sampling_params=sampling, use_tqdm=False)[0]
+                completion = list(cold.outputs[0].token_ids)
+                assert len(completion) == output_len
+                metrics = cold.outputs[0].request_perf_metrics.speculative_decoding
+                assert metrics.total_draft_tokens > 0
+
+                # Reuse at least one full generated block. The final two generated tokens
+                # leave room for the target and the MTP drafter's lookahead.
+                continuation = prompt + completion[:-2] + words[:2]
+                warm = llm.generate(
+                    [continuation],
+                    sampling_params=SamplingParams(max_tokens=8, temperature=0, end_id=-1),
+                    use_tqdm=False,
+                )[0]
+                if offload:
+                    assert warm.cached_tokens >= prompt_len + block_size
+                else:
+                    # The resident drafter publishes its prompt and needs one token of lookahead.
+                    assert warm.cached_tokens >= prompt_len - 1
+                pair = (completion, list(warm.outputs[0].token_ids))
+                assert len(pair[1]) == 8
+                results[offload] = pair
+                if offload:
+                    llm.get_stats(timeout=10)
+                    short_words = llm.tokenizer.encode("Spring summer autumn winter. ")
+                    long_words = llm.tokenizer.encode("Monday Tuesday Wednesday Thursday Friday. ")
+                    short = (short_words * (1024 // len(short_words) + 1))[:1024]
+                    long = (long_words * (prompt_len // len(long_words) + 1))[:prompt_len]
+                    outputs = llm.generate(
+                        [short, long],
+                        SamplingParams(max_tokens=32, temperature=0, end_id=-1),
+                        use_tqdm=False,
+                    )
+                    assert all(len(output.outputs[0].token_ids) == 32 for output in outputs)
+                    batches = [
+                        entry["inflightBatchingStats"] for entry in llm.get_stats(timeout=10)
+                    ]
+                    assert any(
+                        batch["numContextRequests"] > 0 and batch["numGenRequests"] > 0
+                        for batch in batches
+                    ), "The longer prefill must execute beside the shorter request's MTP decode."
+        assert results[True] == results[False]
+
     @skip_pre_blackwell
     @pytest.mark.skip_less_mpi_world_size(8)
     @parametrize_with_ids("tp_size,ep_size", [(8, 8)])

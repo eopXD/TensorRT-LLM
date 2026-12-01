@@ -1464,6 +1464,10 @@ class DSAVanillaAttention(VanillaAttention):
             sparse_params = sparse_attention_config.to_sparse_params(layer_idx=layer_idx)
         if sparse_params is None:
             raise ValueError("sparse_params is required for DSAVanillaAttention and cannot be None")
+        if sparse_params.enable_kv_cache_offload:
+            raise NotImplementedError(
+                "DSA sparse KV cache offload requires the TRTLLM attention backend"
+            )
         if mla_params is None:
             raise ValueError("DSAVanillaAttention requires MLA parameters")
         if pos_embd_params is None:

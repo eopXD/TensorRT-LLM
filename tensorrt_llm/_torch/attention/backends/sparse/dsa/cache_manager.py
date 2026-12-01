@@ -23,6 +23,7 @@ from tensorrt_llm._utils import (
     get_size_in_bytes,
     get_sm_version,
     is_sm_100f,
+    prefer_pinned,
 )
 from tensorrt_llm.bindings import DataType
 from tensorrt_llm.bindings.executor import KvCacheConfig
@@ -32,6 +33,7 @@ from tensorrt_llm.mapping import Mapping
 from tensorrt_llm.runtime.kv_cache_manager_v2 import (
     AttentionLayerConfig,
     BufferConfig,
+    BufferId,
     DataRole,
     PageIndexMode,
 )
@@ -541,6 +543,10 @@ class DSACacheManagerV2(SparseOffloadCacheMixin, KVCacheManagerV2):
     read through a per-request GPU cache of single-token units; the indexer
     K-cache (``INDEX_KEY``) stays on the GPU. Full-indexer and shared-indexer
     layers differ only in where their selection comes from.
+
+    A worker that also prefills lends pages of the same GPU pool to prefill and
+    decode. Each prefill addresses consecutive tokens through its block table.
+    Each decode addresses its selected tokens through its private page reservation.
     """
 
     # The history is already NVFP4 here; only the mixed-precision high layers are added.
@@ -548,6 +554,8 @@ class DSACacheManagerV2(SparseOffloadCacheMixin, KVCacheManagerV2):
     _own_pool_is_mixed_precision_low = True
     # Offload resolves every verify and draft token of a request in one selection.
     _sparse_offload_allows_speculation = True
+    # A step's prefill rows run on the latent's GPU pages, its decode rows through the arena.
+    _sparse_offload_supports_prefill = True
 
     def __init__(
         self,
@@ -670,17 +678,32 @@ class DSACacheManagerV2(SparseOffloadCacheMixin, KVCacheManagerV2):
                 layer: self._latent_arena_pool_tensors(descriptor)
                 for layer, descriptor in self._sparse_offload_descriptors.items()
             }
+            if self._sparse_local_handoff:
+                first = self._sparse_offload_descriptors[self.pp_layers[0]]
+                self.kv_cache_pool_pointers, _ = self._latent_arena_pool_tensors(first)
+                self.kv_cache_pool_mapping = torch.tensor(
+                    [(0, layer) for layer in range(self.num_local_layers)],
+                    dtype=torch.int32,
+                    pin_memory=prefer_pinned(),
+                    device="cpu",
+                )
             if self.dtype == DataType.NVFP4:
                 self._sparse_latent_nvfp4_arenas = self._latent_nvfp4_arena_views(
                     self._sparse_offload_descriptors
                 )
-        primary_converters = [
-            self.impl.get_page_index_converter(local_layer_idx, Role.KEY)
-            for local_layer_idx in range(self.num_local_layers)
-        ]
-        self._primary_pool_page_index_params = [
-            (int(converter.scale), int(converter.layer_offset)) for converter in primary_converters
-        ]
+        if self._sparse_local_handoff:
+            self._primary_pool_page_index_params = [
+                (self.num_local_layers, layer) for layer in range(self.num_local_layers)
+            ]
+        else:
+            primary_converters = [
+                self.impl.get_page_index_converter(local_layer_idx, Role.KEY)
+                for local_layer_idx in range(self.num_local_layers)
+            ]
+            self._primary_pool_page_index_params = [
+                (int(converter.scale), int(converter.layer_offset))
+                for converter in primary_converters
+            ]
         local_indexer_mask = self.indexer_k_cache_local_layer_mask
         full_indexer_local_layers = [
             local_layer_idx
@@ -809,11 +832,37 @@ class DSACacheManagerV2(SparseOffloadCacheMixin, KVCacheManagerV2):
         block_indices = self.host_kv_cache_block_offsets[0, copy_idx, 0, :]
         return block_indices.clamp(min=0, max=self.num_blocks - 1).to(torch.int32)
 
+    def copy_batch_block_offsets(
+        self,
+        dst_tensor: torch.Tensor,
+        request_ids: list[int],
+        beam_width: int,
+        num_contexts: int,
+        num_seqs: int,
+        max_blocks: int | None = None,
+    ) -> None:
+        if not self._sparse_local_handoff:
+            return super().copy_batch_block_offsets(
+                dst_tensor, request_ids, beam_width, num_contexts, num_seqs, max_blocks
+            )
+        width = (
+            dst_tensor.shape[-1] if max_blocks is None else min(max_blocks, dst_tensor.shape[-1])
+        )
+        if num_contexts:
+            pages = self.get_sparse_prefill_block_indices(request_ids[:num_contexts], width)
+            # The MLA writer adds the layer offset from kv_cache_pool_mapping.
+            offsets = torch.empty_like(pages, pin_memory=prefer_pinned())
+            torch.mul(pages, self.num_local_layers, out=offsets)
+            dst_tensor[:, :num_contexts, :, :width].copy_(
+                offsets[None, :, None, :], non_blocking=True
+            )
+        dst_tensor[:, num_contexts:num_seqs, :, :width].fill_(-1)
+
     def get_unique_primary_pool(self) -> torch.Tensor:
         """Return the uniform MLA K pool in the V1-compatible layout."""
         if self._unique_primary_pool is not None:
             return self._unique_primary_pool
-        if self._enable_kv_cache_offload:
+        if self._enable_kv_cache_offload and not self._sparse_local_handoff:
             raise RuntimeError(
                 "With KV cache offload the MLA latent's pages are host memory; attention "
                 "reads it through the sparse cache arena"
@@ -830,28 +879,38 @@ class DSACacheManagerV2(SparseOffloadCacheMixin, KVCacheManagerV2):
         if any(num_heads != first_num_heads for num_heads in self.num_kv_heads_per_layer):
             raise ValueError("DSA requires a uniform KV head count")
 
-        first_converter = self.impl.get_page_index_converter(0, Role.KEY)
-        if int(first_converter.expansion) != 1:
-            raise ValueError("DSA MLA K-cache does not support page expansion")
-        if int(first_converter.layer_offset) != 0:
-            raise ValueError("The first DSA layer must start at pool offset 0")
-        if int(first_converter.scale) != self.num_local_layers:
-            raise ValueError("DSA requires one uniformly coalesced K page per local layer")
+        if self._sparse_local_handoff:
+            first = self._sparse_offload_descriptors[self.pp_layers[0]]
+            base_address = first.arena_base_addresses[first.data_buffer_index]
+            num_slots = self._shared_sparse_page_count
+        else:
+            first_converter = self.impl.get_page_index_converter(0, Role.KEY)
+            if int(first_converter.expansion) != 1:
+                raise ValueError("DSA MLA K-cache does not support page expansion")
+            if int(first_converter.layer_offset) != 0:
+                raise ValueError("The first DSA layer must start at pool offset 0")
+            if int(first_converter.scale) != self.num_local_layers:
+                raise ValueError("DSA requires one uniformly coalesced K page per local layer")
 
-        page_stride = self.impl.get_page_stride(0, Role.KEY)
-        base_address = self.impl.get_mem_pool_base_address(0, Role.KEY, PageIndexMode.SHARED)
-        for local_layer_idx in range(1, self.num_local_layers):
-            converter = self.impl.get_page_index_converter(local_layer_idx, Role.KEY)
-            if int(converter.scale) != int(first_converter.scale) or int(converter.expansion) != 1:
-                raise ValueError("DSA requires a uniform page-index mapping across layers")
-            if int(converter.layer_offset) != local_layer_idx:
-                raise ValueError("DSA requires K pages to follow local-layer order")
-            address = self.impl.get_mem_pool_base_address(
-                local_layer_idx, Role.KEY, PageIndexMode.SHARED
-            )
-            expected_address = base_address + int(converter.layer_offset) * page_stride
-            if int(address) != int(expected_address):
-                raise ValueError("DSA requires contiguous per-layer K pages in each slot")
+            page_stride = self.impl.get_page_stride(0, Role.KEY)
+            base_address = self.impl.get_mem_pool_base_address(0, Role.KEY, PageIndexMode.SHARED)
+            for local_layer_idx in range(1, self.num_local_layers):
+                converter = self.impl.get_page_index_converter(local_layer_idx, Role.KEY)
+                if (
+                    int(converter.scale) != int(first_converter.scale)
+                    or int(converter.expansion) != 1
+                ):
+                    raise ValueError("DSA requires a uniform page-index mapping across layers")
+                if int(converter.layer_offset) != local_layer_idx:
+                    raise ValueError("DSA requires K pages to follow local-layer order")
+                address = self.impl.get_mem_pool_base_address(
+                    local_layer_idx, Role.KEY, PageIndexMode.SHARED
+                )
+                expected_address = base_address + int(converter.layer_offset) * page_stride
+                if int(address) != int(expected_address):
+                    raise ValueError("DSA requires contiguous per-layer K pages in each slot")
+
+            num_slots = self.blocks_in_primary_pool
 
         element_per_container = 2 if self.dtype == DataType.NVFP4 else 1
         dtype = torch.int8 if self.dtype == DataType.NVFP4 else self.dtype
@@ -860,7 +919,7 @@ class DSACacheManagerV2(SparseOffloadCacheMixin, KVCacheManagerV2):
             self.tokens_per_block * first_num_heads * storage_head_dim // element_per_container
         )
         shape = [
-            self.blocks_in_primary_pool,
+            num_slots,
             self.num_local_layers,
             1,
             elements_per_layer,
@@ -927,7 +986,8 @@ class DSACacheManagerV2(SparseOffloadCacheMixin, KVCacheManagerV2):
             raise ValueError("DSA KV cache offload requires a positive index_topk")
 
     def _sparse_latent_roles(self) -> Tuple[DataRole, ...]:
-        """The latent buffers offload keeps in host memory: data, and NVFP4 block scales."""
+        """The latent buffers whose history offload keeps in host memory: data, and NVFP4
+        block scales."""
         if self.dtype == DataType.NVFP4:
             return (Role.KEY, Role.KEY_BLOCK_SCALE)
         return (Role.KEY,)
@@ -993,22 +1053,16 @@ class DSACacheManagerV2(SparseOffloadCacheMixin, KVCacheManagerV2):
                 continue
             # A sparse buffer's size is still a whole page; the layer's sparse_cache
             # divides it into one-token units of the single-head latent.
-            buffers = [
-                BufferConfig(role=buffer.role, size=buffer.size, is_sparse=True)
-                if buffer.role in sparse_roles
-                else buffer
-                for buffer in layer.buffers
-            ]
             layers.append(
                 AttentionLayerConfig(
                     layer_id=layer.layer_id,
-                    buffers=buffers,
+                    buffers=self._sparse_offload_buffers(layer.buffers, sparse_roles),
                     sliding_window_size=layer.sliding_window_size,
                     num_sink_tokens=layer.num_sink_tokens,
                     sparse_cache=cache_for(int(layer.layer_id)),
                 )
             )
-        return replace(config, layers=layers)
+        return replace(config, layers=layers, sparse_local_prefill=self._sparse_local_handoff)
 
     def get_sparse_offload_descriptors(self) -> dict[int, SparseOffloadLayerDescriptor]:
         """Describe each local layer's MLA latent arena, by global layer index."""
@@ -1020,6 +1074,14 @@ class DSACacheManagerV2(SparseOffloadCacheMixin, KVCacheManagerV2):
                 "path would read every row from the NVFP4 latent without the high-precision rows"
             )
         layout = self._sparse_arena_layout()
+        if self._sparse_local_handoff:
+            # Prefill kernels use one base for the latent and a page stride spanning all layers.
+            for local_layer in range(self.num_local_layers):
+                count, offset = layout.positions[BufferId(local_layer, Role.KEY)]
+                if (count, offset) != (self.num_local_layers, local_layer):
+                    raise ValueError(
+                        "DSA prefill requires every sparse GPU page to hold the latent in layer order"
+                    )
         leaders = self._selection_leaders()
         return {
             layer: self._build_sparse_offload_descriptor(
@@ -1145,12 +1207,12 @@ class DSACacheManagerV2(SparseOffloadCacheMixin, KVCacheManagerV2):
         **kwargs,
     ):
         sparse_attention_config = model_config.sparse_attention_config
-        if (
+        offload = (
             sparse_attention_config is not None
             and sparse_attention_config.get_kv_cache_offload_config() is not None
-        ):
-            # The latent's history lives in host memory; only the indexer K-cache
-            # takes device bytes per token.
+        )
+        if offload:
+            # The latent has its own GPU budget, shared by prefill and decode.
             return _get_full_indexer_cache_size_per_token(model_config, mapping, num_layers)
         cache_bytes = DSACacheManager.get_cache_size_per_token(
             model_config, mapping, num_layers=num_layers, **kwargs
@@ -1160,10 +1222,10 @@ class DSACacheManagerV2(SparseOffloadCacheMixin, KVCacheManagerV2):
             config = model_config.pretrained_config
             rope_head_dim = int(getattr(config, "qk_rope_head_dim", 0))
             head_dim = int(getattr(config, "kv_lora_rank", 0)) + rope_head_dim
-            # The cache manager settles the layout from the same facts; offload returned above.
+            # The cache manager settles the layout from the same facts.
             layout = resolve_nvfp4_mla_kv_cache_layout(
                 _get_nvfp4_mla_record_unsupported_reason(
-                    head_dim, rope_head_dim, kwargs.get("kv_cache_config"), False
+                    head_dim, rope_head_dim, kwargs.get("kv_cache_config"), offload
                 ),
                 mapping,
             )

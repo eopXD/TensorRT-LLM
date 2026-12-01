@@ -322,6 +322,15 @@ sparse_attention_config:
   enable_heuristic_topk: true
 ```
 
+On an aggregated SM100 worker, set `kv_cache_config.use_kv_cache_manager_v2: true` and
+`sparse_attention_config.enable_kv_cache_offload: true` to keep the full MLA latent in
+host memory. Prefill and decode share a sparse GPU page pool. Once a prompt is backed on
+host, its GPU pages become available to other requests. Decode holds a bounded private
+working set and fetches selected tokens through it. The indexer stays on the GPU.
+Single-beam generation supports fixed-length, one-model MTP-Eagle verification and
+overlap scheduling. The host history budget and dense indexer capacity also limit how
+many requests fit.
+
 See the
 [DeepSeek V3/V3.2 example](source:examples/models/core/deepseek_v3/README.md)
 for model precision, hardware, parallelism, MTP, chunked-prefill, cache-reuse,

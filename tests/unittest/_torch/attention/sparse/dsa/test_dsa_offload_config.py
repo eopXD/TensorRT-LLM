@@ -132,3 +132,15 @@ def test_selection_leaders_follow_the_indexer_runs(indexer_mask, pp_layers, expe
     )
 
     assert DSACacheManagerV2._selection_leaders(manager) == expected
+
+
+def test_vanilla_backend_rejects_dsa_offload():
+    from tensorrt_llm._torch.attention.backends.sparse.dsa.vanilla_backend import (
+        DSAVanillaAttention,
+    )
+
+    config = DeepSeekSparseAttentionConfig(enable_kv_cache_offload=True)
+    with pytest.raises(NotImplementedError, match="requires the TRTLLM attention backend"):
+        DSAVanillaAttention(
+            layer_idx=0, num_heads=16, head_dim=576, sparse_params=config.to_sparse_params()
+        )

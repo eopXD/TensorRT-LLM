@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """DSACacheManagerV2 with sparse KV cache offload, on the native KV cache manager."""
 
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -9,7 +10,13 @@ import torch
 
 from tensorrt_llm._torch.attention.backends.sparse.dsa import DSACacheManagerV2
 from tensorrt_llm._torch.attention.backends.sparse.dsa import custom_ops as dsa_custom_ops
-from tensorrt_llm._torch.attention.backends.sparse.dsa.backend import DSATrtllmAttention
+from tensorrt_llm._torch.attention.backends.sparse.dsa.backend import (
+    DSATrtllmAttention,
+    sparse_arena_kv_lens,
+    sparse_arena_request_indices,
+    sparse_arena_seq_offset,
+    sparse_arena_token_offset,
+)
 from tensorrt_llm._torch.attention.backends.sparse.dsa.metadata import DSAtrtllmAttentionMetadata
 from tensorrt_llm._torch.attention.backends.sparse.dsa.module import forward_sparse_attn_custom_op
 from tensorrt_llm._torch.attention.backends.sparse.offload import (
@@ -22,12 +29,19 @@ from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttention
 from tensorrt_llm._torch.disaggregation.resource.cache_reuse import create_cache_reuse_adapter
 from tensorrt_llm._torch.models.checkpoints.hf import rank_striped_read_ahead
 from tensorrt_llm._torch.modules.multi_stream_utils import with_multi_stream
+from tensorrt_llm._torch.pyexecutor.cuda_graph_runner import cuda_graph_dummy_request_id
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import Role
-from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest
+from tensorrt_llm._torch.pyexecutor.kv_cache.sparse_offload_memory import sparse_arena_bytes
+from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest, LlmRequestState
 from tensorrt_llm._utils import TensorWrapper, convert_to_torch_tensor, is_sm_100f
 from tensorrt_llm.bindings import DataType, SamplingConfig
 from tensorrt_llm.bindings.internal.batch_manager import CacheType as CacheTypeCpp
-from tensorrt_llm.llmapi.llm_args import DeepSeekSparseAttentionConfig, KvCacheConfig
+from tensorrt_llm.conversation_params import ConversationParams
+from tensorrt_llm.llmapi.llm_args import (
+    DeepSeekSparseAttentionConfig,
+    KvCacheConfig,
+    MTPDecodingConfig,
+)
 from tensorrt_llm.mapping import Mapping
 from tensorrt_llm.runtime.kv_cache_manager_v2 import PageIndexMode, _introspection
 
@@ -80,14 +94,25 @@ def _manager(
     pretrained_config: SimpleNamespace | None = None,
     kv_cache_config: KvCacheConfig | None = None,
     max_batch_size: int = MAX_BATCH_SIZE,
+    max_num_tokens: int = 8192,
+    is_disagg: bool = True,
+    enable_stats: bool = False,
+    spec_config: MTPDecodingConfig | None = None,
 ) -> DSACacheManagerV2:
+    """Build a manager for a disaggregated generation worker, or with ``is_disagg=False``
+    for a worker that prefills too."""
     sparse_config = DeepSeekSparseAttentionConfig(
         index_head_dim=128,
         index_n_heads=32,
         index_topk=TOPK,
         enable_kv_cache_offload=offload,
         kv_cache_offload_config=(
-            {"gpu_cache_factor": 2.0, "host_history_size": 1 << 30} if offload else {}
+            {
+                "gpu_cache_factor": max(2, spec_config.tokens_per_gen_step if spec_config else 1),
+                "host_history_size": 1 << 30,
+            }
+            if offload
+            else {}
         ),
     )
     if kv_cache_config is None:
@@ -102,19 +127,23 @@ def _manager(
         head_dim=HEAD_DIM,
         tokens_per_block=TOKENS_PER_BLOCK,
         max_seq_len=1024,
+        max_num_tokens=max_num_tokens,
         max_batch_size=max_batch_size,
         mapping=Mapping(world_size=1, rank=0, tp_size=1, pp_size=1),
         dtype=dtype,
         sparse_attention_config=sparse_config,
         pretrained_config=pretrained_config or _pretrained_config(num_layers),
+        is_disagg=is_disagg,
+        enable_stats=enable_stats,
+        spec_config=spec_config,
     )
 
 
-def _request(request_id: int, prompt_len: int) -> LlmRequest:
+def _request(request_id: int, prompt_len: int, *, token_offset: int = 0) -> LlmRequest:
     return LlmRequest(
         request_id=request_id,
         max_new_tokens=32,
-        input_tokens=list(range(prompt_len)),
+        input_tokens=list(range(token_offset, token_offset + prompt_len)),
         sampling_config=SamplingConfig(),
         is_streaming=False,
     )
@@ -746,6 +775,761 @@ def test_received_prompt_is_reused_from_host_pages():
         manager.shutdown()
 
 
+def test_aggregated_history_charges_only_the_indexer_to_the_dense_gpu_pool():
+    manager = _manager(dtype=DataType.NVFP4, is_disagg=False)
+    try:
+        config = manager.kv_cache_manager_py_config
+        assert config.sparse_local_prefill
+        assert manager._ensure_sparse_batch().sparse_arena_bytes == sparse_arena_bytes(
+            config, manager.max_batch_size, shared_pages=manager._shared_sparse_page_count
+        )
+        for local_layer, layer in enumerate(config.layers):
+            sparse_roles = {str(buf.role) for buf in layer.buffers if buf.is_sparse}
+            assert sparse_roles == {str(Role.KEY), str(Role.KEY_BLOCK_SCALE)}
+            expected = INDEXER_BYTES_PER_TOKEN if local_layer in FULL_INDEXER_LAYERS else 0
+            assert manager.get_layer_bytes_per_token(local_layer, Role.ALL) == expected
+            assert layer.sparse_cache.num_selected_blocks == TOPK
+        pool = manager.get_unique_primary_pool()
+        assert pool.shape[:2] == (manager._shared_sparse_page_count, NUM_LAYERS)
+        for descriptor in manager.get_sparse_offload_descriptors().values():
+            assert pool.data_ptr() == descriptor.arena_base_addresses[descriptor.data_buffer_index]
+    finally:
+        manager.shutdown()
+
+
+@pytest.mark.parametrize(
+    ("num_contexts", "image_seqs", "seq_lens", "arena_seqs", "arena_tokens"),
+    [
+        # A decode-only step: every request reads the arena.
+        (0, 0, [2, 2, 2], [0, 1, 2], [0, 0, 1, 1, 2, 2]),
+        # Two prefill requests ahead of two decode requests.
+        (2, 2, [5, 3, 2, 2], [2, 3], [0, 0, 1, 1]),
+        # The same step in a later draft pass: every request a one-token generation row.
+        (0, 2, [1, 1, 1, 1], [2, 3], [0, 1]),
+        # Prefill requests alone.
+        (2, 2, [5, 3], [], []),
+    ],
+    ids=["decode-only", "mixed", "mixed-draft-pass", "prefill-only"],
+)
+def test_arena_rows_follow_the_requests_still_prefilling(
+    num_contexts, image_seqs, seq_lens, arena_seqs, arena_tokens
+):
+    """The arena's part of a step starts after the requests that are in their prefill."""
+    request_of_token = [seq for seq, length in enumerate(seq_lens) for _ in range(length)]
+    metadata = SimpleNamespace(
+        num_contexts=num_contexts,
+        num_ctx_tokens=sum(seq_lens[:num_contexts]),
+        num_seqs=len(seq_lens),
+        num_tokens=len(request_of_token),
+        sparse_image_seqs=image_seqs,
+        req_idx_per_token=torch.tensor(request_of_token, dtype=torch.int32, device="cuda"),
+        kv_lens_cuda=torch.arange(100, 100 + len(seq_lens), dtype=torch.int32, device="cuda"),
+    )
+    first = sparse_arena_seq_offset(metadata)
+    assert list(range(first, len(seq_lens))) == arena_seqs
+    assert sparse_arena_token_offset(metadata) == len(request_of_token) - len(arena_tokens)
+    assert sparse_arena_request_indices(metadata).tolist() == arena_tokens
+    assert sparse_arena_kv_lens(metadata).tolist() == [100 + seq for seq in arena_seqs]
+
+
+def _prefill_latent_pages(manager, layer: int, request_id: int, length: int) -> list[torch.Tensor]:
+    width = (length + TOKENS_PER_BLOCK - 1) // TOKENS_PER_BLOCK
+    slots = manager.get_sparse_prefill_block_indices([request_id], width)[0].tolist()
+    assert all(slot >= 0 for slot in slots)
+    pool = manager.get_unique_primary_pool()
+    return [pool[slot, layer].view(torch.int32).reshape(TOKENS_PER_BLOCK, -1) for slot in slots]
+
+
+def test_a_prefilled_prompt_decodes_from_its_host_copy():
+    """What a prefill writes to the latent's GPU pages is what its decode steps fetch.
+
+    A request prefills in two chunks, tagging every token row it writes in the GPU
+    pages. Its first decode step selects rows across the prompt and must read them from
+    the arena, which fetches from the host copies, so the tags it reads show that the
+    copy ran and covered the block the prompt ends in. A second request repeats the
+    prompt while the first is still decoding: it takes the committed blocks from the
+    reuse tree, prefills only the rest beside the first one's decode step, and decodes
+    the first request's rows from the shared blocks and its own from the tail.
+    """
+    manager = _manager(
+        kv_cache_config=KvCacheConfig(enable_block_reuse=True, max_tokens=16384, host_cache_size=0),
+        is_disagg=False,
+    )
+    try:
+        manager._validate_sparse_history_policy()
+        prompt_len = 3 * TOKENS_PER_BLOCK + 5
+        shared_len = 3 * TOKENS_PER_BLOCK
+        descriptors = manager.get_sparse_offload_descriptors()
+        arenas = {
+            layer: _arena_rows(descriptor, descriptor.data_buffer_index, HEAD_DIM)
+            for layer, descriptor in descriptors.items()
+        }
+        state = allocate_sparse_offload_state(
+            lambda name, shape, dtype: torch.empty(shape, dtype=dtype, device="cuda"),
+            descriptors,
+            max_batch_size=MAX_BATCH_SIZE,
+            topk=TOPK,
+            max_in_flight_units=MAX_IN_FLIGHT_UNITS,
+        )
+
+        def admit(request: LlmRequest, end: int) -> int:
+            """Give a prefill chunk ending at ``end`` its pages; return where it starts."""
+            assert manager.prepare_context(request)
+            start = request.context_current_position
+            assert manager.resize_context(request, end - start)
+            return start
+
+        def prefill(request: LlmRequest, start: int, end: int) -> None:
+            """Tag the rows of the chunk in the GPU pages, as the model's write does."""
+            rid = request.py_request_id
+            for layer in range(NUM_LAYERS):
+                pages = _prefill_latent_pages(manager, layer, rid, end)
+                for position in range(start, end):
+                    page, offset = divmod(position, TOKENS_PER_BLOCK)
+                    pages[page][offset, :3] = torch.tensor(
+                        [position, layer, rid], dtype=torch.int32, device="cuda"
+                    )
+            request.context_current_position = end
+
+        def decode(request: LlmRequest, owner, beside: LlmRequest | None = None) -> None:
+            """Run one decode step, checking which request wrote each fetched prompt row."""
+            rid = request.py_request_id
+            assert manager.try_allocate_generation(request)
+            contexts = [] if beside is None else [beside]
+            scheduled = SimpleNamespace(context_requests=contexts, generation_requests=[request])
+            manager.prepare_resources(scheduled)
+            manager.prepare_sparse_offload(state, [rid], beam_width=1)
+            # A request holds a Batch row once it decodes, and not while it prefills.
+            assert rid in manager._sparse_batch_members
+            assert beside is None or beside.py_request_id not in manager._sparse_batch_members
+            cache = manager.kv_cache_map[rid]
+            assert not cache.in_sparse_image_phase
+            history = cache.history_length
+            batch_row = state.batch_rows[0].item()
+            units = [*range(0, shared_len, 4), *range(shared_len, prompt_len), history]
+            topk = torch.full((1, TOPK), -1, dtype=torch.int32, device="cuda")
+            topk[0, : len(units)] = torch.tensor(units, dtype=torch.int32)
+            request_indices = torch.zeros(1, dtype=torch.int32, device="cuda")
+            kv_lengths = torch.tensor([history + 1], dtype=torch.int32, device="cuda")
+            out = torch.empty((1, TOPK), dtype=torch.int32, device="cuda")
+            for layer in range(NUM_LAYERS):
+                writes = manager.prepare_sparse_write_indices(state, layer)
+                data = state.out_slots[layer][descriptors[layer].data_buffer_index]
+                write_row = writes[batch_row, data, 0].item()
+                assert write_row >= 0
+                arenas[layer][write_row, :3] = torch.tensor(
+                    [history, layer, rid], dtype=torch.int32, device="cuda"
+                )
+                fetched = manager.fetch_sparse_indices(
+                    state, layer, topk, request_indices, kv_lengths
+                )
+                merge_sparse_arena_indices(
+                    topk,
+                    request_indices,
+                    state.batch_rows,
+                    state.active_request_count,
+                    kv_lengths,
+                    state.history_lengths,
+                    fetched[:, data, :],
+                    writes[:, data, 0],
+                    out,
+                    unit_tokens=1,
+                )
+                got = arenas[layer][out[0, : len(units)].long(), :3].tolist()
+                expected = [
+                    [unit, layer, rid if unit >= prompt_len else owner(unit)] for unit in units
+                ]
+                assert got == expected, (rid, layer)
+            if beside is not None:
+                # The prefill chunk of the same step writes its GPU pages.
+                prefill(beside, beside.context_current_position, prompt_len)
+            manager.update_forward_resources(scheduled, wait_for_input_copy=lambda: None)
+            manager.update_context_resources(scheduled)
+            torch.cuda.synchronize()
+            # The write-back put this step's row in the host copy, not in the GPU page.
+            page, offset = divmod(history, TOKENS_PER_BLOCK)
+            for layer in range(NUM_LAYERS):
+                home = _latent_history_pages(manager, layer, rid)
+                assert home[page][offset, :3].tolist() == [history, layer, rid]
+
+        def hand_off(request: LlmRequest) -> None:
+            """Wait for the host copies as the executor's poll does, then start decoding."""
+            cache = manager.kv_cache_map[request.py_request_id]
+            assert cache.in_sparse_image_phase
+            torch.cuda.synchronize()
+            assert manager.sparse_handoff_ready(request)
+            request.state = LlmRequestState.GENERATION_IN_PROGRESS
+
+        first = _request(1, prompt_len)
+        for end in (2 * TOKENS_PER_BLOCK + 9, prompt_len):
+            start = admit(first, end)
+            scheduled = SimpleNamespace(context_requests=[first], generation_requests=[])
+            # A step of prefill requests alone publishes no Batch.
+            manager.prepare_resources(scheduled)
+            assert not manager._sparse_batch_members
+            prefill(first, start, end)
+            manager.update_context_resources(scheduled)
+
+        hand_off(first)
+        decode(first, owner=lambda unit: 1)
+        first_pages = {
+            layer: manager.get_batch_cache_indices([1], layer_idx=layer)[0]
+            for layer in range(NUM_LAYERS)
+        }
+
+        second = _request(2, prompt_len)
+        start = admit(second, prompt_len)
+        # The committed blocks come from the tree, with the host copies they already have.
+        assert start >= shared_len
+        for layer in range(NUM_LAYERS):
+            shared_pages = manager.get_batch_cache_indices([2], layer_idx=layer)[0][:3]
+            assert shared_pages == first_pages[layer][:3]
+        # The first request decodes in the step the second prefills in.
+        decode(first, owner=lambda unit: 1, beside=second)
+        hand_off(second)
+        # The match may reach into the partial block, whose rows the second then left
+        # as the first wrote them.
+        decode(second, owner=lambda unit: 1 if unit < start else 2)
+        manager.free_resources(first)
+        manager.free_resources(second)
+    finally:
+        manager.shutdown()
+
+
+def _prefill_and_hand_off(manager, request: LlmRequest) -> None:
+    """Back the prompt and release its prefill pages before the first decode admission."""
+    assert manager.prepare_context(request)
+    assert manager.resize_context(request, request.prompt_len - request.context_current_position)
+    scheduled = SimpleNamespace(context_requests=[request], generation_requests=[])
+    manager.prepare_resources(scheduled)
+    request.context_current_position = request.prompt_len
+    manager.update_context_resources(scheduled)
+    torch.cuda.synchronize()
+    assert manager.sparse_handoff_ready(request)
+    request.state = LlmRequestState.GENERATION_IN_PROGRESS
+
+
+def test_reloaned_prefill_page_waits_for_previous_writeback():
+    from kv_cache_manager_v2_tests.kernels import HostGate
+
+    from tensorrt_llm.runtime.kv_cache_manager_v2 import CudaStream
+
+    with torch.cuda.stream(torch.cuda.Stream()):
+        manager = _manager(num_layers=1, max_batch_size=2, max_num_tokens=1024, is_disagg=False)
+    gate = HostGate()
+    writer = torch.cuda.Stream()
+    overwrite = torch.cuda.Event()
+    length = 15 * TOKENS_PER_BLOCK + 1
+    width = (length + TOKENS_PER_BLOCK - 1) // TOKENS_PER_BLOCK
+    first = _request(81, length)
+    second = _request(82, length, token_offset=length)
+    first_step = SimpleNamespace(context_requests=[first], generation_requests=[])
+    second_step = SimpleNamespace(context_requests=[second], generation_requests=[])
+    try:
+        assert manager.prepare_context(first)
+        assert manager.resize_context(first, length)
+        assert manager.prepare_context(second)
+        manager.prepare_resources(first_step)
+        old_slots = manager.get_sparse_prefill_block_indices([81], width)[0].tolist()
+        payload = manager.get_unique_primary_pool().view(torch.int32)
+        for slot in old_slots:
+            payload[slot].fill_(81)
+        torch.cuda.synchronize()
+
+        gate.block_stream(CudaStream(manager._stream.cuda_stream), max_iters=10_000)
+        first.context_current_position = length
+        manager.update_context_resources(first_step)
+        assert not manager.sparse_handoff_ready(first)
+
+        assert manager.resize_context(second, length)
+        new_slots = manager.get_sparse_prefill_block_indices([82], width)[0].tolist()
+        common = set(old_slots).intersection(new_slots)
+        assert common, (
+            "The second prefill must overwrite at least one of the first prefill's pages."
+        )
+        slot = common.pop()
+        with torch.cuda.stream(writer):
+            manager.prepare_resources(second_step)
+            payload[slot].fill_(82)
+            overwrite.record()
+
+        # Give an unordered write a chance to retire while the copy is held. The gate
+        # bounds the wait even if an implementation introduces a host synchronization.
+        deadline = time.monotonic() + 0.25
+        while not overwrite.query() and time.monotonic() < deadline:
+            time.sleep(0.001)
+        assert not manager.sparse_handoff_ready(first)
+        assert not overwrite.query(), "The next prefill wrote before the old payload was backed."
+        gate.release()
+        overwrite.synchronize()
+        manager._stream.synchronize()
+        first_home = _latent_history_pages(manager, 0, 81)[old_slots.index(slot)]
+        assert first_home[0, 0].item() == 81
+        assert payload[slot].flatten()[0].item() == 82
+        manager.free_resources(first)
+        manager.free_resources(second)
+    finally:
+        gate.release()
+        torch.cuda.synchronize()
+        gate.close()
+        manager.shutdown()
+
+
+def test_decode_and_resumed_prefill_share_a_page_limited_gpu_pool():
+    """A suspended partial prompt survives having its GPU pages overwritten by a second request."""
+    manager = _manager(num_layers=1, max_batch_size=2, max_num_tokens=1024, is_disagg=False)
+    prompt_len = 15 * TOKENS_PER_BLOCK + 7
+    chunk_end = prompt_len - TOKENS_PER_BLOCK
+    first = _request(71, prompt_len)
+    second = _request(72, prompt_len, token_offset=prompt_len)
+    width = (prompt_len + TOKENS_PER_BLOCK - 1) // TOKENS_PER_BLOCK
+    first_width = (chunk_end + TOKENS_PER_BLOCK - 1) // TOKENS_PER_BLOCK
+    try:
+        assert width + manager._sparse_decode_pages_per_request <= manager._shared_sparse_page_count
+        assert manager._shared_sparse_page_count < first_width + width
+        assert manager.prepare_context(first)
+        assert manager.resize_context(first, chunk_end)
+        chunk = SimpleNamespace(context_requests=[first], generation_requests=[])
+        manager.prepare_resources(chunk)
+        old_slots = set(manager.get_sparse_prefill_block_indices([71], first_width)[0].tolist())
+        first_tags = torch.arange(chunk_end, device="cuda", dtype=torch.int32) + 1000
+        for i, page in enumerate(_prefill_latent_pages(manager, 0, 71, chunk_end)):
+            values = first_tags[i * TOKENS_PER_BLOCK : (i + 1) * TOKENS_PER_BLOCK]
+            page[: len(values), 0].copy_(values)
+        first.context_current_position = chunk_end
+        manager.update_context_resources(chunk)
+
+        assert manager.prepare_context(second)
+        assert not manager.resize_context(second, prompt_len)
+        manager.suspend_request(first)
+        assert manager.prepare_context(second)
+        assert manager.resize_context(second, prompt_len)
+        chunk = SimpleNamespace(context_requests=[second], generation_requests=[])
+        manager.prepare_resources(chunk)
+        second_slots = set(manager.get_sparse_prefill_block_indices([72], width)[0].tolist())
+        assert len(old_slots & second_slots) > 0
+        for page in _prefill_latent_pages(manager, 0, 72, prompt_len):
+            page.fill_(72)
+        second.context_current_position = prompt_len
+        manager.update_context_resources(chunk)
+        torch.cuda.synchronize()
+        assert manager.sparse_handoff_ready(second)
+        second.state = LlmRequestState.GENERATION_IN_PROGRESS
+        assert manager.try_allocate_generation(second)
+
+        assert manager.prepare_context(first)
+        assert first.context_current_position == chunk_end
+        assert manager.resize_context(first, prompt_len - chunk_end)
+        mixed = SimpleNamespace(context_requests=[first], generation_requests=[second])
+        manager.prepare_resources(mixed)
+        pages = _prefill_latent_pages(manager, 0, 71, prompt_len)
+        restored = torch.cat([p[:, 0] for p in pages])[:chunk_end]
+        torch.testing.assert_close(restored, first_tags)
+
+        descriptors = manager.get_sparse_offload_descriptors()
+        descriptor = descriptors[0]
+        state = allocate_sparse_offload_state(
+            lambda name, shape, dtype: torch.empty(shape, dtype=dtype, device="cuda"),
+            descriptors,
+            max_batch_size=2,
+            topk=TOPK,
+            max_in_flight_units=MAX_IN_FLIGHT_UNITS,
+        )
+        manager.prepare_sparse_offload(state, [72], beam_width=1)
+        manager.prepare_sparse_write_indices(state, 0)
+        selected = torch.full((1, TOPK), -1, dtype=torch.int32, device="cuda")
+        selected[0, 0], selected[0, 1] = 0, prompt_len - 1
+        fetched = manager.fetch_sparse_indices(
+            state,
+            0,
+            selected,
+            torch.zeros_like(selected[0, :1]),
+            torch.tensor([prompt_len + 1], dtype=torch.int32, device="cuda"),
+        )
+        row = state.batch_rows[0].item()
+        rows = fetched[row, state.out_slots[0][descriptor.data_buffer_index], :2].long()
+        assert (rows >= 0).all().item()
+        assert _arena_rows(descriptor, descriptor.data_buffer_index, HEAD_DIM)[
+            rows, 0
+        ].tolist() == [72, 72]
+        manager.update_forward_resources(mixed, wait_for_input_copy=lambda: None)
+        manager.free_resources(first)
+        manager.free_resources(second)
+    finally:
+        torch.cuda.synchronize()
+        manager.shutdown()
+
+
+@pytest.mark.parametrize(
+    ("policy", "prompt_len", "chunk_ends"),
+    [
+        ("all_reusable", 64, (64, 128)),
+        ("per_request", 64, (128,)),
+        ("per_conversation", 70, (32, 96, 128)),
+    ],
+)
+def test_recompute_publishes_backed_history_under_its_reuse_policy(
+    policy: str, prompt_len: int, chunk_ends: tuple[int, ...]
+) -> None:
+    replay_len = chunk_ends[-1]
+    manager = _manager(
+        num_layers=1,
+        is_disagg=False,
+        kv_cache_config=KvCacheConfig(
+            enable_block_reuse=True,
+            block_reuse_config={"policy": policy},
+            max_tokens=16384,
+            host_cache_size=0,
+        ),
+    )
+    try:
+        request = LlmRequest(
+            request_id=1,
+            max_new_tokens=replay_len,
+            input_tokens=list(range(prompt_len)),
+            sampling_config=SamplingConfig(),
+            is_streaming=False,
+        )
+        request.py_conversation_params = ConversationParams(conversation_id="replay")
+        _prefill_and_hand_off(manager, request)
+        for token in range(prompt_len, replay_len):
+            request.add_new_token(token, 0)
+        assert manager.preempt_request(request)
+        manager.reset_reuse_state()
+        request.reset_for_recompute(replay_len)
+        assert (request.orig_prompt_len, request.prompt_len) == (prompt_len, replay_len)
+
+        scheduled = SimpleNamespace(context_requests=[request], generation_requests=[])
+        start = 0
+        for end in chunk_ends:
+            assert manager.prepare_context(request)
+            assert request.context_current_position == start
+            assert manager.resize_context(request, end - start)
+            manager.prepare_resources(scheduled)
+            request.context_current_position = end
+            manager.update_context_resources(scheduled)
+            assert manager.kv_cache_map[request.py_request_id].history_length == end
+            start = end
+
+        cache = manager.kv_cache_map[request.py_request_id]
+        manager._stream.synchronize()
+        assert manager.sparse_handoff_ready(request)
+        published = replay_len if policy == "all_reusable" else prompt_len
+        assert cache.num_committed_tokens == published
+        request.state = LlmRequestState.GENERATION_IN_PROGRESS
+        assert manager.try_allocate_generation(request)
+        manager.prepare_resources(
+            SimpleNamespace(context_requests=[], generation_requests=[request])
+        )
+        assert not cache.in_sparse_image_phase
+        manager.free_resources(request)
+
+        probe = _request(2, replay_len + 1)
+        assert manager.prepare_context(probe)
+        assert probe.context_current_position == published
+        manager.free_resources(probe)
+    finally:
+        manager.shutdown()
+
+
+def test_generated_block_rebase_refetches_the_canonical_latent() -> None:
+    """Both requests complete the same radix block with different tagged latent rows."""
+    manager = _manager(
+        num_layers=1,
+        is_disagg=False,
+        kv_cache_config=KvCacheConfig(
+            enable_block_reuse=True,
+            block_reuse_config={"policy": "all_reusable"},
+            max_tokens=16384,
+            host_cache_size=0,
+        ),
+    )
+    try:
+        descriptors = manager.get_sparse_offload_descriptors()
+        descriptor = descriptors[0]
+        rows = _arena_rows(descriptor, descriptor.data_buffer_index, HEAD_DIM)
+        state = allocate_sparse_offload_state(
+            lambda name, shape, dtype: torch.empty(shape, dtype=dtype, device="cuda"),
+            descriptors,
+            max_batch_size=MAX_BATCH_SIZE,
+            topk=TOPK,
+            max_in_flight_units=1,
+        )
+        pos = TOKENS_PER_BLOCK - 1
+        requests = [_request(1, pos), _request(2, pos)]
+        for request in requests:
+            _prefill_and_hand_off(manager, request)
+            request.add_new_token(pos, 0)
+            assert manager.try_allocate_generation(request)
+        scheduled = SimpleNamespace(context_requests=[], generation_requests=requests)
+        manager.prepare_resources(scheduled)
+        ids = [r.py_request_id for r in requests]
+        manager.prepare_sparse_offload(state, ids, beam_width=1)
+        writes = manager.prepare_sparse_write_indices(state, 0)
+        slot = state.out_slots[0][descriptor.data_buffer_index]
+        for i, request in enumerate(requests):
+            dest = writes[state.batch_rows[i].item(), slot, 0].item()
+            assert dest >= 0
+            rows[dest, 0] = request.py_request_id
+        manager.update_forward_resources(scheduled, wait_for_input_copy=lambda: None)
+        for request in requests:
+            # The newest output has no materialized KV.
+            request.add_new_token(pos + 1, 0)
+        manager.update_resources(scheduled)
+        assert all(manager.kv_cache_map[rid].num_committed_tokens == pos + 1 for rid in ids)
+
+        # Fetch again on the second request: its previously resident row was
+        # written by request 2, whereas the rebased page belongs to request 1.
+        second = requests[1]
+        assert manager.try_allocate_generation(second)
+        manager.prepare_resources(
+            SimpleNamespace(context_requests=[], generation_requests=[second])
+        )
+        manager.prepare_sparse_offload(state, [second.py_request_id], beam_width=1)
+        manager.prepare_sparse_write_indices(state, 0)
+        selected = torch.full((1, TOPK), -1, device="cuda", dtype=torch.int32)
+        selected[0, 0] = pos
+        fetched = manager.fetch_sparse_indices(
+            state,
+            0,
+            selected,
+            torch.zeros(1, device="cuda", dtype=torch.int32),
+            torch.tensor([pos + 2], device="cuda", dtype=torch.int32),
+        )
+        index = fetched[state.batch_rows[0].item(), slot, 0].item()
+        assert index >= 0
+        assert rows[index, 0].item() == 1
+
+        probe = _request(3, pos + 3)
+        assert manager.prepare_context(probe)
+        assert probe.context_current_position == pos + 1
+        assert manager.resize_context(probe, probe.prompt_len - probe.context_current_position)
+        manager._stream.synchronize()
+        restored = _prefill_latent_pages(manager, 0, probe.py_request_id, probe.prompt_len)
+        assert restored[0][pos, 0].item() == 1
+        manager.free_resources(probe)
+        for request in requests:
+            manager.free_resources(request)
+    finally:
+        manager.shutdown()
+
+
+def test_mtp_graph_padding_never_occupies_a_private_decode_lease() -> None:
+    manager = _manager(
+        num_layers=1, is_disagg=False, spec_config=MTPDecodingConfig(max_draft_len=2)
+    )
+    try:
+        pad = cuda_graph_dummy_request_id(2, variant=1, max_draft_len=2)
+        padding = manager.add_dummy_requests([pad], is_gen=True, max_num_draft_tokens=2)
+        assert padding is not None
+        real = manager.add_dummy_requests([87], is_gen=True, max_num_draft_tokens=2)
+        assert real is not None
+        manager.prepare_sparse_batch([87, pad, pad])
+        assert manager.get_sparse_batch([87, pad, pad]) is manager._sparse_batch
+        assert set(manager._sparse_page_pool.pages) == {87}
+        assert set(manager._sparse_batch_members) == {87}
+        for req in real + padding:
+            manager.free_resources(req)
+    finally:
+        manager.shutdown()
+
+
+def test_overlap_mtp_publishes_accepted_input_positions_in_order() -> None:
+    """Device acceptance can advance two forwards before the host settles the first."""
+    spec = MTPDecodingConfig(max_draft_len=2)
+    manager = _manager(
+        num_layers=1,
+        is_disagg=False,
+        spec_config=spec,
+        kv_cache_config=KvCacheConfig(
+            enable_block_reuse=True,
+            block_reuse_config={"policy": "all_reusable"},
+            max_tokens=16384,
+            host_cache_size=0,
+        ),
+    )
+    try:
+        descriptors = manager.get_sparse_offload_descriptors()
+        state = allocate_sparse_offload_state(
+            lambda name, shape, dtype: torch.empty(shape, dtype=dtype, device="cuda"),
+            descriptors,
+            max_batch_size=MAX_BATCH_SIZE,
+            topk=TOPK,
+            max_in_flight_units=manager.impl.init_config.sparse_max_in_flight_tokens,
+            queries_per_request=spec.tokens_per_gen_step,
+        )
+        length = TOKENS_PER_BLOCK - 2
+        request = _request(1, length)
+        _prefill_and_hand_off(manager, request)
+        request.add_new_token(length, 0)
+        request.py_draft_tokens = [length + 1, length + 2]
+        batch = SimpleNamespace(context_requests=[], generation_requests=[request])
+        cache = manager.kv_cache_map[1]
+
+        def forward(kept: int, tag: int) -> None:
+            assert manager.try_allocate_generation(request)
+            manager.prepare_resources(batch)
+            manager.prepare_sparse_offload(state, [1], beam_width=1)
+            batch_row = state.batch_rows[0].item()
+            for layer, descriptor in descriptors.items():
+                writes = manager.prepare_sparse_write_indices(state, layer)
+                slot = state.out_slots[layer][descriptor.data_buffer_index]
+                dest = writes[batch_row, slot, :3].long()
+                assert (dest >= 0).all()
+                rows = _arena_rows(descriptor, descriptor.data_buffer_index, HEAD_DIM)
+                rows[dest, 0] = torch.arange(tag, tag + 3, device="cuda", dtype=torch.int32)
+            manager.update_forward_resources(
+                batch,
+                wait_for_input_copy=lambda: None,
+                forward_outputs={
+                    "new_tokens_lens": torch.tensor([kept], device="cuda", dtype=torch.int32),
+                    "sparse_batch_rows": state.batch_rows,
+                },
+            )
+
+        def settle(kept: int) -> None:
+            request.py_num_accepted_draft_tokens = kept - 1
+            request.py_rewind_len = 3 - kept
+            for _ in range(kept):
+                request.add_new_token(request.max_beam_num_tokens, 0)
+            manager.update_resources(batch)
+
+        forward(2, 10)
+        forward(1, 20)
+        assert cache.num_committed_tokens == length
+        settle(2)
+        assert cache.num_committed_tokens == length + 2
+        settle(1)
+        assert cache.num_committed_tokens == length + 3
+        forward(3, 30)
+        request.state = LlmRequestState.GENERATION_COMPLETE
+        settle(3)
+        end = length + 6
+        assert cache.num_committed_tokens == end == request.max_beam_num_tokens - 1
+        manager.free_resources(request)
+
+        # The draft at i consumes the token at i+1 as match evidence.
+        probe = _request(2, end + 2)
+        assert manager.prepare_context(probe)
+        restored_end = end - manager.reuse_match_backoff
+        assert probe.context_current_position == restored_end
+        assert manager.resize_context(probe, probe.prompt_len - restored_end)
+        manager._stream.synchronize()
+        for layer in descriptors:
+            pages = _prefill_latent_pages(manager, layer, 2, probe.prompt_len)
+            tagged = [
+                pages[i // TOKENS_PER_BLOCK][i % TOKENS_PER_BLOCK, 0].item()
+                for i in range(length, restored_end)
+            ]
+            assert tagged == [10, 11, 20, 30, 31, 32][: restored_end - length]
+        manager.free_resources(probe)
+    finally:
+        manager.shutdown()
+
+
+@pytest.mark.parametrize("draft_pass", [False, True], ids=["target", "draft-pass"])
+def test_a_mixed_step_addresses_the_writer_behind_its_prefill_rows(monkeypatch, draft_pass):
+    """Decode requests behind a prefill request write their arena rows, found at their place.
+
+    The latent writer reads a request's one-token pages at the request's position in the
+    step. One prefill request leads two decode requests here, as a context row in the
+    target forward and as a one-token generation row in a later draft pass, and in both
+    the decode requests' private pages must follow the prefilling request.
+    """
+    manager = _manager(num_layers=2, is_disagg=False)
+    decoding = [_request(21, TOKENS_PER_BLOCK + 6), _request(22, 9)]
+    prefilling = _request(23, 40)
+    try:
+        for request in decoding:
+            _prefill_and_hand_off(manager, request)
+        assert manager.prepare_context(prefilling)
+        assert manager.resize_context(prefilling, prefilling.prompt_len)
+        for request in decoding:
+            assert manager.try_allocate_generation(request)
+        scheduled = SimpleNamespace(context_requests=[prefilling], generation_requests=decoding)
+        manager.prepare_resources(scheduled)
+        ids = [request.py_request_id for request in [prefilling, *decoding]]
+        slots = manager.get_sparse_prefill_block_indices(ids, 1)
+        offsets = torch.empty((1, 3, 2, 1), dtype=torch.int32, device="cuda")
+        manager.copy_batch_block_offsets(offsets, ids, beam_width=1, num_contexts=1, num_seqs=3)
+        assert offsets[0, 0, :, 0].tolist() == [slots[0, 0].item() * manager.num_local_layers] * 2
+        assert (offsets[0, 1:] == -1).all().item()
+        descriptors = manager.get_sparse_offload_descriptors()
+        state = allocate_sparse_offload_state(
+            lambda name, shape, dtype: torch.empty(shape, dtype=dtype, device="cuda"),
+            descriptors,
+            max_batch_size=MAX_BATCH_SIZE,
+            topk=TOPK,
+            max_in_flight_units=MAX_IN_FLIGHT_UNITS,
+        )
+        manager.prepare_sparse_offload(
+            state, [request.py_request_id for request in decoding], beam_width=1
+        )
+        histories = [manager.kv_cache_map[r.py_request_id].history_length for r in decoding]
+        assert histories == [request.prompt_len for request in decoding]
+        prefill_tokens = 1 if draft_pass else prefilling.prompt_len
+        request_of_token = [0] * prefill_tokens + [1, 2]
+        metadata = SimpleNamespace(
+            kv_cache_manager=manager,
+            sparse_offload_state=state,
+            sparse_offload_stream=None,
+            sparse_offload_write_pending=None,
+            sparse_latent_block_offsets=torch.full(
+                (1, MAX_BATCH_SIZE, 2, 1), -1, dtype=torch.int32, device="cuda"
+            ),
+            sparse_latent_write_slots=torch.full(
+                (MAX_BATCH_SIZE,), -1, dtype=torch.int32, device="cuda"
+            ),
+            sparse_image_seqs=1,
+            block_table=slots.cuda(),
+            num_contexts=0 if draft_pass else 1,
+            num_ctx_tokens=0 if draft_pass else prefill_tokens,
+            num_seqs=3,
+            num_tokens=len(request_of_token),
+            req_idx_per_token=torch.tensor(request_of_token, dtype=torch.int32, device="cuda"),
+            kv_lens_cuda=torch.tensor(
+                [prefilling.prompt_len + draft_pass, histories[0] + 1, histories[1] + 1],
+                dtype=torch.int32,
+                device="cuda",
+            ),
+        )
+        seen = {}
+
+        def consume_write_mapping(self, fused_q, q_pe, latent_cache, metadata, **kwargs):
+            target = kwargs["latent_write_target"]
+            seen["pages"] = target.block_offsets[0, :, 0, 0].tolist()
+            seen["slots"] = target.write_slots.tolist()
+
+        monkeypatch.setattr(TrtllmAttention, "mla_rope_generation", consume_write_mapping)
+        backend = object.__new__(DSATrtllmAttention)
+        backend.layer_idx = 0
+        backend.sparse_params = SimpleNamespace(enable_kv_cache_offload=True)
+        latent = torch.empty(
+            (len(decoding) + int(draft_pass), HEAD_DIM), dtype=torch.bfloat16, device="cuda"
+        )
+        backend.mla_rope_generation(None, None, latent, metadata)
+
+        writes = manager.prepare_sparse_write_indices(state, 0)
+        data = state.out_slots[0][descriptors[0].data_buffer_index]
+        rows = state.batch_rows[: len(decoding)].long()
+        arena_rows = writes[rows, data, 0].tolist()
+        assert all(row >= 0 for row in arena_rows)
+        if draft_pass:
+            page = metadata.block_table[0, 0].item()
+            prefill_row = page * manager.num_local_layers * TOKENS_PER_BLOCK + prefilling.prompt_len
+            assert seen["pages"] == [prefill_row, *arena_rows, -1]
+            assert seen["slots"] == [0, 0, 0]
+        else:
+            assert seen["pages"] == [-1, *arena_rows, -1]
+            assert seen["slots"] == [0, 0]
+        manager.update_forward_resources(scheduled, wait_for_input_copy=lambda: None)
+        for request in (*decoding, prefilling):
+            manager.free_resources(request)
+    finally:
+        torch.cuda.synchronize()
+        manager.shutdown()
+
+
 def test_nvfp4_attention_reads_the_selected_rows_dequantized():
     """Attention reads FP8 scratch rows dequantized from the arena rows the merge picked.
 
@@ -793,8 +1577,12 @@ def test_nvfp4_attention_reads_the_selected_rows_dequantized():
         metadata = SimpleNamespace(
             kv_cache_manager=manager,
             sparse_offload_state=state,
+            sparse_offload_runs_prefill=False,
+            sparse_image_seqs=0,
             num_contexts=0,
+            num_ctx_tokens=0,
             num_seqs=1,
+            num_tokens=1,
             sparse_mla_topk=TOPK,
             req_idx_per_token=torch.zeros(1, dtype=torch.int32, device="cuda"),
             kv_lens_cuda=torch.tensor([prompt_len + 1], dtype=torch.int32, device="cuda"),
@@ -886,7 +1674,10 @@ def test_overlapped_write_mapping_tracks_reordered_requests(monkeypatch, dtype, 
         sparse_latent_write_slots=torch.full(
             (MAX_BATCH_SIZE,), -1, dtype=torch.int32, device="cuda"
         ),
+        sparse_image_seqs=0,
         # One query token per request, at its history watermark.
+        num_contexts=0,
+        num_ctx_tokens=0,
         num_tokens=len(requests),
         num_seqs=len(requests),
         req_idx_per_token=torch.arange(len(requests), dtype=torch.int32, device="cuda"),
@@ -1106,6 +1897,163 @@ def test_shared_layer_prefetch_preserves_history(monkeypatch, dtype, capture, ex
             manager.update_forward_resources(scheduled, wait_for_input_copy=lambda: None)
         for request in requests:
             manager.free_resources(request)
+    finally:
+        torch.cuda.synchronize()
+        manager.shutdown()
+
+
+def test_nvfp4_context_gathers_cached_and_new_tokens_from_shared_pages():
+    """A chunk crossing a sparse page boundary reads paired latent and scale rows for its layer."""
+    manager = _manager(num_layers=2, dtype=DataType.NVFP4, is_disagg=False)
+    layer = 1
+    total = TOKENS_PER_BLOCK + 2
+    req = _request(12, total)
+    try:
+        assert manager.prepare_context(req)
+        assert manager.resize_context(req, total)
+        manager.prepare_resources(SimpleNamespace(context_requests=[req], generation_requests=[]))
+        offsets = torch.empty((1, 1, 2, 2), dtype=torch.int32, device="cuda")
+        manager.copy_batch_block_offsets(offsets, [req.py_request_id], 1, 1, 1)
+        block_table = offsets[0, :, 0].div(manager.num_local_layers, rounding_mode="floor")
+        data, scales = manager.get_sparse_latent_nvfp4_arenas(layer)
+        # Codes 0x2 and 0x4 denote 1 and 2 respectively. The two rows use
+        # different block scales, so addressing only one role correctly fails.
+        for page, code, scale in zip(block_table[0].tolist(), (0x22, 0x44), (1.0, 2.0)):
+            first = (page * manager.num_local_layers + layer) * TOKENS_PER_BLOCK
+            data[first : first + TOKENS_PER_BLOCK].fill_(code)
+            scales[first : first + TOKENS_PER_BLOCK].fill_(scale)
+        topk = torch.tensor(
+            [[TOKENS_PER_BLOCK - 2, TOKENS_PER_BLOCK + 1, -1]], dtype=torch.int32, device="cuda"
+        )
+        query = torch.tensor([0], dtype=torch.int32, device="cuda")
+        lengths = torch.tensor([0, total], dtype=torch.int64, device="cuda")
+        output = torch.empty((3, 1, HEAD_DIM), dtype=torch.float8_e4m3fn, device="cuda")
+        indices = torch.empty_like(topk)
+        page_scale, layer_offset = manager.get_primary_pool_page_index_params(layer)
+        torch.ops.trtllm.nvfp4_mla_context_kv_cache_gather(
+            manager.kv_cache_pool_pointers,
+            manager.kv_cache_pool_mapping,
+            topk,
+            query,
+            block_table,
+            lengths,
+            output,
+            indices,
+            torch.ones(1, device="cuda"),
+            layer,
+            total,
+            TOKENS_PER_BLOCK,
+            page_scale * TOKENS_PER_BLOCK,
+            layer_offset,
+            manager.mla_kv_cache_residual_dim,
+            data.shape[0],
+        )
+        assert indices[0, -1].item() == -1
+        torch.testing.assert_close(
+            output.float()[indices[0, :2].long(), 0, 0], torch.tensor([1.0, 4.0], device="cuda")
+        )
+    finally:
+        torch.cuda.synchronize()
+        manager.shutdown()
+
+
+def test_later_mtp_pass_copies_only_new_misses_in_eager_and_graph_replay():
+    """A repeated selection preserves cached hits and each follower copies the owner's new miss."""
+    spec = MTPDecodingConfig(max_draft_len=2)
+    manager = _manager(is_disagg=False, spec_config=spec)
+    try:
+        descriptors = manager.get_sparse_offload_descriptors()
+        state = allocate_sparse_offload_state(
+            lambda name, shape, dtype: torch.empty(shape, dtype=dtype, device="cuda"),
+            descriptors,
+            max_batch_size=MAX_BATCH_SIZE,
+            topk=TOPK,
+            max_in_flight_units=manager.impl.init_config.sparse_max_in_flight_tokens,
+            queries_per_request=spec.tokens_per_gen_step,
+        )
+        req = _request(33, TOKENS_PER_BLOCK)
+        _prefill_and_hand_off(manager, req)
+        req.add_new_token(req.prompt_len, 0)
+        req.py_draft_tokens = [11, 12]
+        assert manager.try_allocate_generation(req)
+        manager.prepare_resources(SimpleNamespace(context_requests=[], generation_requests=[req]))
+        manager.prepare_sparse_offload(state, [req.py_request_id], beam_width=1)
+
+        # Exercise a shared indexer and its follower, and the embedded MTP layer
+        # whose indexer is independent. All three use distinct payload rows.
+        layers = (2, 3, manager.pp_layers[-1])
+        assert tuple(descriptors[layer].selection_owner for layer in layers) == (2, 2, None)
+        backends = []
+        arenas = []
+        for layer in layers:
+            backend = object.__new__(DSATrtllmAttention)
+            backend.layer_idx = layer
+            backends.append(backend)
+            desc = descriptors[layer]
+            arena = _arena_rows(desc, desc.data_buffer_index, HEAD_DIM)[:, 0]
+            arenas.append(arena)
+            home = _latent_history_pages(manager, layer, req.py_request_id)[0]
+            home[:, 0] = 100 * layer + torch.arange(TOKENS_PER_BLOCK, device="cuda")
+        # All layers' data cells occupy the same physical pool. A skipped
+        # follower copy must leave a value distinguishable from its host data.
+        arenas[0].fill_(-42)
+
+        first = torch.full((1, TOPK), -1, dtype=torch.int32, device="cuda")
+        later = torch.full_like(first, -1)
+        metadata = SimpleNamespace(
+            kv_cache_manager=manager,
+            sparse_offload_state=state,
+            sparse_image_seqs=0,
+            num_contexts=0,
+            num_ctx_tokens=0,
+            num_tokens=1,
+            num_seqs=1,
+            sparse_mla_topk=TOPK,
+            in_mtp_draft_loop=True,
+            indexer_skip_topk=False,
+            req_idx_per_token=torch.zeros(1, dtype=torch.int32, device="cuda"),
+            kv_lens_cuda=torch.tensor([req.prompt_len + 1], dtype=torch.int32, device="cuda"),
+            sparse_offload_attn_indices=torch.empty_like(first),
+        )
+        args = SimpleNamespace(sparse_runtime_params=SimpleNamespace())
+        seen = torch.empty((len(layers), 2), dtype=torch.int32, device="cuda")
+
+        def draft_passes():
+            for repeat, selection in ((False, first), (True, later)):
+                metadata.indexer_skip_topk = repeat
+                for idx, (layer, backend, arena) in enumerate(zip(layers, backends, arenas)):
+                    manager.prepare_sparse_write_indices(state, layer)
+                    indices = backend._sparse_offload_arena_indices(selection, metadata, args)
+                    if repeat:
+                        seen[idx].copy_(arena.index_select(0, indices[0, :2].long()))
+                    else:
+                        # A second copy of the first miss overwrites this marker.
+                        arena.index_fill_(0, indices[0, :1].long(), -7)
+
+        def select(token):
+            first[0, 0] = later[0, 0] = token
+            later[0, 1] = token + 1
+
+        def publish():
+            manager._stream.wait_stream(torch.cuda.current_stream())
+            state.batch.wait_published()
+            state.batch.publish()
+            torch.cuda.current_stream().wait_stream(manager._stream)
+
+        select(0)
+        draft_passes()
+        assert seen.tolist() == [[-7, 100 * layer + 1] for layer in layers]
+        # Capture with resident inputs and replay with new misses. A host-only
+        # reset during capture leaves the old count live on the second resolve.
+        publish()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            draft_passes()
+        for token in (2, 4):
+            publish()
+            select(token)
+            graph.replay()
+            assert seen.tolist() == [[-7, 100 * layer + token + 1] for layer in layers]
     finally:
         torch.cuda.synchronize()
         manager.shutdown()

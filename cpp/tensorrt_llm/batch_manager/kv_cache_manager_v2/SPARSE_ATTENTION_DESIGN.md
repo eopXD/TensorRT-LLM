@@ -5,7 +5,7 @@ SPDX-License-Identifier: Apache-2.0
 
 # Sparse attention in KVCacheManagerV2
 
-Target: the **decode instance of a disaggregated deployment**.
+KVCacheManagerV2 serves sparse decode from host-backed history. An aggregated DSA worker also serves prefill from a shared pool of GPU pages.
 
 **Implemented**: the resolve, copy, index and flush-list kernels; `Batch`; the per-request
 reservation and device state; batch-wide write-back through `Batch::flushSparseUnits()`
@@ -17,7 +17,7 @@ Compression is a separate feature, configured through
 `KvCacheCompressionConfig` rather than through anything here, and needs nothing
 sparse-specific -- see *Compression*.
 
-A separate instance serves prefill. The GPU cache holds one resident set per
+On an aggregated worker, [prefill and decode share GPU pages](#aggregated-dsa-serving). The GPU cache holds one resident set per
 `(request, layer)`, not one per KV head; a model whose heads select independently is served
 through the union of its heads' selections. See *Device-side cache*. Kernel fusion
 remains future work; so do multi-beam requests. `ISparseUnitGather` is retired — see
@@ -80,20 +80,15 @@ entry and the selection unit is already a page.
 
 ## Shape of the design
 
-1. **No new tier or medium.** What varies is the *memory kind of a pool group*: a sparse
-   life cycle's level-0 pool group is backed by host memory, a dense one by GPU memory.
-   Level 1 stays an ordinary codec target for both.
-2. **`BufferConfig.is_sparse` is a per-buffer flag** and selects that backing. A sparse
-   buffer requires a lifecycle of its own. Sparse buffers of the same size still coalesce
-   with each other.
+1. **Level zero spans device and host pools.** Dense buffers use GPU memory and sparse history uses pinned host memory. Level one remains the codec target.
+2. **`BufferConfig.is_sparse` selects a pool's backing.** Buffers with the same size and sparsity can coalesce. A dense indexer and the sparse history it selects can share a logical block.
 3. **Every page of a sparse buffer locks at level 0**, like every other page. Sparse pages
    are ordinary hot pages — coalesced, addressed by page index, reachable through
    `get_mem_pool_base_address`, and visible to the transceiver — that happen to live in
    host memory.
-4. **All GPU residency is the per-request cache**, which is a dedicated arena rather than a
-   storage tier. A sparse buffer has no separately managed GPU pages: both the block being
-   written and the history a step selects occupy cache cells, drawn from the same lease and
-   replaced by the same eviction.
+4. **Decode keeps its selected history and in-flight writes in a per-request GPU cache.**
+   A disaggregated worker provides contiguous leases. An aggregated DSA worker borrows
+   private pages from the same GPU pool that supplies prefill.
 5. **A completed unit can be fetched from its host page.** The batch queues write-back
    of units crossed by a history advance before the next fetch. Until device history
    passes a unit, its GPU cell holds the request's live KV and stays pinned.
@@ -298,19 +293,15 @@ Fetch and write-index preparation use the **device** history watermark. It can a
 include the accepted tokens while the host still counts their positions in the
 reservation.
 
-The lease size depends on configuration alone. It is taken when the cache is seated in
-a `Batch` and returned when it leaves, so a request holds cells exactly while it is being
-stepped: one still receiving its disaggregated history, or sitting a step out, holds none.
-Seating cannot fail for want of a cell, because the arena is sized from the same
-`constraints` the Batch takes its rows from -- a free row therefore has a free lease, and
-the fetch path never has to handle exhaustion. Because every request of a life cycle needs
-exactly the same number of cells, the arena is a fixed-size-block free list rather than a
-general allocator.
+The lease size follows from the sparse cache configuration. On a disaggregated worker the
+payload is sized for every batch row at construction. On an aggregated worker the scheduler
+reserves the decode request's pages from the shared pool before seating it. A continuing
+decoder can retain its lease when another request runs a prefill-only step.
 
 Leaving returns the lease with every entry free. Write-back preserves completed units in
 their host pages, so a request that rejoins starts with an empty GPU cache.
 
-### Why the cache is a flat array of cells
+### Contiguous decode leases on a disaggregated worker
 
 A lease is one contiguous run of buffer-sized cells, and an entry resolves to one by
 arithmetic alone:
@@ -850,22 +841,10 @@ already classifies them. The miss half counts selected-history misses, excluding
 when a selection resolve also restores one. The two are produced together and agree by construction on
 what they count; hits are their difference and are never stored.
 
-**Each row adds its own contribution, rather than anything reading a total afterwards.**
-This is the part that is easy to get wrong. The step's counters — `work.total` and anything
-beside it — are cleared once per `publish()`, not once per fetch, which is what lets one
-clear cover every layer without a non-kernel node between each resolve and the work before
-it. A consumer downstream that read those counters and folded them into a cumulative pair
-would therefore be correct only if every layer were fetched exactly once per publish. That
-is what a step does, but the interface permits more, and a second fetch of a layer would
-silently re-add the first one's totals. Accumulating per CTA from the values the row holds
-in registers has no such precondition, costs two atomics per row, and needs no ordering
-against anything.
-
-It also keeps the whole mechanism inside one kernel: nothing in the copy, no programmatic
-dependency to reason about, and no need to exclude the write-back — which shares the copy
-kernel and whose moved units are due to be written rather than units the cache failed to
-hold. The in-flight resolve contributes nothing on its own, since it has no selection and
-its ordinals sit above the watermark.
+**Each row adds its own contribution.** The resolve adds the hits and misses it classified
+for that row directly from its registers. The counters therefore measure selections on
+each pass, including repeated draft passes that choose previously resident entries. The
+copy and write-back kernels do not change the hit rate.
 
 64-bit counters: a step at B = 256 with a 2048-wide selection resolves millions of units per
 layer, so a 32-bit pair would wrap within a few hundred steps — and a wrapped miss count
@@ -1019,7 +998,7 @@ device's shared memory beside the row (`sparse_resolve_max_cache_entries`), but 
 MTP4 on SM100, for example, the shared memory holds fewer than the 16,256 entries the probe
 can name. A step therefore never meets a row it cannot resolve, which would stop the process.
 
-The batch reserves `max_batch_size` leases of `N` units per buffer. For measured demand,
+On a disaggregated worker the batch reserves `max_batch_size` leases of `N` units per buffer. For measured demand,
 see [Measuring how full the cache gets](#measuring-how-full-the-cache-gets).
 
 ## Python surface
@@ -1226,19 +1205,17 @@ buffer and its work list from descriptors and block coordinates; the flush-list 
 addresses its row from the staged view. Each then waits for the one thing that is genuinely
 produced upstream.
 
-**The work-list counters are cleared once a step, in `publish()`**, not once per producer.
-That is not a micro-optimisation: a clear is a memset, and a memset is not a kernel, so one
-standing between every resolve and whatever ran before it would sever the launch dependency
-at each of a model's layers -- for DeepSeek-V4, sixty-one times a step.
+**A step clears its work-list counters together in `publish()`.** Each selection has its
+own fetch counter. A layer that resolves once therefore starts with zero misses, while
+the fetches of its shared-indexer followers consume the list it produced. A single list
+of payloads serves the life cycle because all consumers of a selection finish with those
+payloads before the next resolver overwrites them.
 
-What makes one clear enough is that the counters are per layer and per direction, so no two
-producers in a step share one. The fetch keeps a *single* list, reused from layer to layer,
-because a layer's copy has consumed it before the next layer's resolve overwrites it; only
-the counter has to read zero when a resolve starts. Per-layer lists would have cost the
-layer count times the list, which is megabytes, against a counter's four bytes.
-
-A step that somehow skipped `publish()` would have its second resolve add on top of the
-first's count, and the claim's bound check would fail rather than quietly overrun the list.
+One-model MTP uses the same embedded layer on consecutive draft passes. Before its second
+and later resolves, `Batch::restartSparseSelection()` clears that selection's counter on
+the resolver's stream. This starts a fresh list even when the indexer reuses its top-k.
+The resident entries and in-flight writes survive the reset. A captured draft pass replays
+its reset, resolve and copies in the same order.
 
 Global **writes** stay below the wait in all three, even where the datum looks private. A
 block that has not yet waited may still be running beside a grid that could read what it
@@ -1456,11 +1433,38 @@ stale ordinal still resolves to a real page of the same request. The combination
 arise today in any case: a sliding window already bounds a step's reads to a narrow fixed
 span, which is the span a selection would otherwise have to discover.
 
+## Aggregated DSA serving
+
+An aggregated worker stores the dense indexer on the GPU and each layer's full MLA latent in
+pinned host memory. These buffers belong to the logical KV block held by a request or the
+prefix tree. The separate sparse GPU pool gives prefill and decode interchangeable payload
+pages. Each physical page contains token rows for all local layers of its pool. NVFP4 data
+and scale pools use the same physical page numbers.
+
+| Phase | What the scheduler reserves from the sparse GPU pool |
+| --- | --- |
+| Prefill | Pages covering the cached prefix and new tokens needed by this forward, including draft writes |
+| Decode | A private page list covering `max_cached_units` per sparse buffer |
+| Suspended prefill | Clean GPU pages eligible for reclamation. The logical block retains the valid KV in host memory. |
+
+On a prefix hit or resume after eviction, the cache manager restores the needed tokens from
+their host pages into the newly assigned GPU pages. After each context forward it copies the
+newly written range back on the cache stream. The last chunk releases the prefill allocation.
+The executor admits the first decode step when host backing is complete on each owning rank
+and it has consumed the final prefill sample and drafts.
+
+For a seated decode request, `SparseArenaView::pageTable` maps a lease's logical page to a
+physical page of the shared pool. Fetch, write-back, and output-index conversion use that same
+table for the lifetime of the lease. The device history advances by the accepted MTP input
+count before the next overlapped forward. With generation prefix reuse enabled, commit
+publishes the stable token prefix after write-back. Rebasing a block onto an existing radix
+page invalidates the corresponding entries in the decode cache.
+
 ## Standing limits and invariants
 
 Properties the rest of the design is entitled to assume.
 
-- **Decode only.** A separate prefill instance computes and transfers the prompt KV.
+- **Aggregated prefill** uses the shared sparse page pool described above. Disaggregated generation reads history received from its context worker.
 - **History is monotonic for a request.** `resize()` rejects a decrease in host history.
   `advanceSparseHistory()` accepts only nonnegative advances within published capacity,
   and `publish()` preserves device-managed rows' watermarks.

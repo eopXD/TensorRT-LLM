@@ -39,7 +39,6 @@ from tensorrt_llm._torch.attention.backends.vanilla import VanillaAttention
 from tensorrt_llm._torch.custom_ops.torch_custom_ops import MXFP8GemmRunner
 from tensorrt_llm._torch.models.modeling_utils import remove_weights
 from tensorrt_llm._torch.modules.linear import MXFP8LinearMethod
-from tensorrt_llm._torch.pyexecutor import config_utils
 from tensorrt_llm._torch.pyexecutor.config_utils import (
     check_local_sparse_handoff_supported,
     has_local_sparse_handoff,
@@ -2101,17 +2100,13 @@ def test_kv_cache_offload_makes_a_disaggregated_worker_decode_only(config, expec
 
 
 @pytest.mark.cpu_only
-def test_aggregated_offload_is_refused_until_its_algorithm_supports_it(monkeypatch) -> None:
-    config = _OffloadingSparseAttentionConfig()
-    # A generation worker, and a worker without offload, are not the handoff's concern.
-    check_local_sparse_handoff_supported(config, is_disagg=True)
-    check_local_sparse_handoff_supported(DeepSeekSparseAttentionConfig(), is_disagg=False)
-    with pytest.raises(NotImplementedError, match="offloading is not supported yet"):
-        check_local_sparse_handoff_supported(config, is_disagg=False)
-    monkeypatch.setattr(
-        config_utils, "AGGREGATED_SPARSE_OFFLOAD_ALGORITHMS", frozenset({"offloading"})
-    )
-    check_local_sparse_handoff_supported(config, is_disagg=False)
+def test_aggregated_offload_accepts_dsa_and_rejects_unsupported_algorithms() -> None:
+    dsa = DeepSeekSparseAttentionConfig(enable_kv_cache_offload=True)
+    check_local_sparse_handoff_supported(dsa, is_disagg=False)
+    v4 = DeepSeekV4SparseAttentionConfig(enable_kv_cache_offload=True)
+    check_local_sparse_handoff_supported(v4, is_disagg=True)
+    with pytest.raises(NotImplementedError, match="dsa.*is not supported yet"):
+        check_local_sparse_handoff_supported(v4, is_disagg=False)
 
 
 @pytest.mark.cpu_only

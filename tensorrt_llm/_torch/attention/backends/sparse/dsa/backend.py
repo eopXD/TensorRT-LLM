@@ -72,6 +72,37 @@ def _get_nvfp4_mla_kv_cache_amax() -> float:
     return amax
 
 
+def sparse_arena_seq_offset(metadata: DSAtrtllmAttentionMetadata) -> int:
+    """Return the step's first request that reads its latent through the offload arena.
+
+    The requests before it are in their prefill and read the latent's device pages.
+    They lead the step as context requests, and stay in front when a draft pass
+    presents them as generation rows.
+    """
+    return max(metadata.num_contexts, metadata.sparse_image_seqs)
+
+
+def sparse_arena_token_offset(metadata: DSAtrtllmAttentionMetadata) -> int:
+    """Return the step's first token of a request that reads its latent through the arena."""
+    image_generations = metadata.sparse_image_seqs - metadata.num_contexts
+    if image_generations <= 0:
+        return metadata.num_ctx_tokens
+    # A prefill request presented as a generation row feeds one token.
+    return metadata.num_ctx_tokens + image_generations
+
+
+def sparse_arena_request_indices(metadata: DSAtrtllmAttentionMetadata) -> torch.Tensor:
+    """Return each arena token's request, by position among the requests reading the arena."""
+    tokens = metadata.req_idx_per_token[sparse_arena_token_offset(metadata) : metadata.num_tokens]
+    offset = sparse_arena_seq_offset(metadata)
+    return tokens - offset if offset else tokens
+
+
+def sparse_arena_kv_lens(metadata: DSAtrtllmAttentionMetadata) -> torch.Tensor:
+    """Return the KV length of each request reading the arena, this step's tokens included."""
+    return metadata.kv_lens_cuda[sparse_arena_seq_offset(metadata) : metadata.num_seqs]
+
+
 class DSATrtllmAttention(TrtllmAttention):
     """TRT-LLM attention layer with DSA sparse indexer for MLA models."""
 
@@ -191,14 +222,8 @@ class DSATrtllmAttention(TrtllmAttention):
                     : topk_indices.shape[1],
                 ].copy_(topk_indices)
 
-        if self.sparse_params.enable_kv_cache_offload:
-            if not is_generation:
-                raise NotImplementedError(
-                    "DSA KV cache offload runs decode batches only; context requests reach "
-                    "an offloading worker through disaggregated KV transfer"
-                )
+        if self._reads_sparse_arena(metadata, is_generation):
             return self._sparse_offload_arena_indices(topk_indices, metadata, forward_args), None
-
         local_layer_idx = self.get_local_layer_idx(metadata)
         kv_cache_dtype = getattr(metadata.kv_cache_manager, "dtype", None)
         if kv_cache_dtype == tensorrt_llm.bindings.DataType.NVFP4 and not is_generation:
@@ -328,59 +353,94 @@ class DSATrtllmAttention(TrtllmAttention):
             )
         return topk_indices_global, None
 
+    def _reads_sparse_arena(
+        self, metadata: DSAtrtllmAttentionMetadata, is_generation: bool
+    ) -> bool:
+        """Whether this phase's rows read the latent through the offload arena.
+
+        Decode rows do. Prefill rows read the latent's device pages, as without offload,
+        including requests presented as generation rows during drafting.
+
+        Raises:
+            NotImplementedError: A prefill row on a worker whose latent has no device pages.
+        """
+        if not self.sparse_params.enable_kv_cache_offload:
+            return False
+        if is_generation:
+            return True
+        if not getattr(metadata, "sparse_offload_runs_prefill", False):
+            raise NotImplementedError(
+                "DSA KV cache offload runs decode batches only; context requests reach "
+                "an offloading worker through disaggregated KV transfer"
+            )
+        return False
+
     def _sparse_offload_arena_indices(
         self,
         topk_indices: torch.Tensor,
         metadata: DSAtrtllmAttentionMetadata,
         forward_args: AttentionForwardArgs,
     ) -> torch.Tensor:
-        """Fetch this layer's selected history and return its latent arena rows.
+        """Map the generation range's selections into one shared GPU index space.
 
-        The selection holds token ordinals in query order; a request's query tokens
-        are consecutive. History tokens come from the fetch, the tokens written this
-        step from their write rows, and attention reads both through the layer's
-        arena base. An
-        NVFP4 latent is first dequantized to FP8 scratch rows, and attention reads
-        those instead, as it does from the GPU-resident NVFP4 cache.
+        Later draft passes present each prefilling request as a one-token generation
+        row. Its selections use the prefill page table; decode selections use the
+        request's resident entries and this step's reserved write rows.
         """
         state = metadata.sparse_offload_state
-        if state is None or state.write_layer != self.layer_idx:
-            raise RuntimeError("Write this layer's latent row before sparse attention")
-        if metadata.num_contexts:
+        if state is None:
+            raise RuntimeError("Sparse offload attention requires its GPU page metadata")
+        if metadata.num_contexts and not metadata.sparse_offload_runs_prefill:
             raise NotImplementedError("DSA KV cache offload runs decode batches only")
+        prefill_rows = max(0, metadata.sparse_image_seqs - metadata.num_contexts)
         num_tokens = topk_indices.shape[0]
-        topk = metadata.sparse_mla_topk
-        topk_indices = topk_indices[:, :topk]
-        request_indices = metadata.req_idx_per_token[:num_tokens]
-        kv_lengths = metadata.kv_lens_cuda[: metadata.num_seqs]
+        topk_indices = topk_indices[:, : metadata.sparse_mla_topk]
+        indices = metadata.sparse_offload_attn_indices[:num_tokens]
         descriptor = state.layers[self.layer_idx]
-        if getattr(metadata, "sparse_offload_fetch_pending", None) == self.layer_idx:
-            metadata.sparse_offload_fetch_event.wait()
-            fetched = state.fetched_indices[len(descriptor.buffer_ids)]
-            metadata.sparse_offload_fetch_pending = None
-        else:
-            fetched = metadata.kv_cache_manager.fetch_sparse_indices(
-                state, self.layer_idx, topk_indices, request_indices, kv_lengths
-            )
         data_index = descriptor.data_buffer_index
-        # Both paths resolve buffers whose arena indices coincide once, into one slice, so
-        # the data buffer is read at its slot rather than at its own position.
-        data_slot = state.out_slots[self.layer_idx][data_index]
-        indices = merge_sparse_arena_indices(
-            topk_indices,
-            request_indices,
-            state.batch_rows,
-            state.active_request_count,
-            kv_lengths,
-            state.history_lengths,
-            fetched[:, data_slot, :],
-            # Entry i is the unit i past the history watermark.
-            state.write_indices[len(descriptor.buffer_ids)][:, data_slot, :],
-            metadata.sparse_offload_attn_indices[:num_tokens],
-            unit_tokens=descriptor.unit_tokens,
-            queries_per_request=state.queries_per_request,
-            coverage=state.coverage,
-        )
+        if prefill_rows:
+            indices[:prefill_rows].copy_(
+                self._prefill_draft_indices(metadata, topk_indices[:prefill_rows])
+            )
+        if num_tokens > prefill_rows:
+            if state.write_layer != self.layer_idx:
+                raise RuntimeError("Write this layer's latent row before sparse attention")
+            topk_indices = topk_indices[prefill_rows:]
+            request_indices = sparse_arena_request_indices(metadata)
+            kv_lengths = sparse_arena_kv_lens(metadata)
+            if getattr(metadata, "sparse_offload_fetch_pending", None) == self.layer_idx:
+                metadata.sparse_offload_fetch_event.wait()
+                fetched = state.fetched_indices[len(descriptor.buffer_ids)]
+                metadata.sparse_offload_fetch_pending = None
+            else:
+                fetched = metadata.kv_cache_manager.fetch_sparse_indices(
+                    state,
+                    self.layer_idx,
+                    topk_indices,
+                    request_indices,
+                    kv_lengths,
+                    repeated_selection=(
+                        getattr(metadata, "in_mtp_draft_loop", False) and metadata.indexer_skip_topk
+                    ),
+                )
+            # Both paths resolve buffers whose arena indices coincide once, into one slice, so
+            # the data buffer is read at its slot rather than at its own position.
+            data_slot = state.out_slots[self.layer_idx][data_index]
+            merge_sparse_arena_indices(
+                topk_indices,
+                request_indices,
+                state.batch_rows,
+                state.active_request_count,
+                kv_lengths,
+                state.history_lengths,
+                fetched[:, data_slot, :],
+                # Entry i is the unit i past the history watermark.
+                state.write_indices[len(descriptor.buffer_ids)][:, data_slot, :],
+                indices[prefill_rows:],
+                unit_tokens=descriptor.unit_tokens,
+                queries_per_request=state.queries_per_request,
+                coverage=state.coverage,
+            )
         if state.nvfp4_scratch is None:
             forward_args.sparse_runtime_params.aux_kv_cache_pool_ptr = (
                 descriptor.arena_base_addresses[data_index]
@@ -409,7 +469,8 @@ class DSATrtllmAttention(TrtllmAttention):
         if not self.sparse_params.enable_kv_cache_offload or not do_multi_stream():
             return
         stream = metadata.sparse_offload_stream
-        if stream is None:
+        if stream is None or metadata.num_seqs <= sparse_arena_seq_offset(metadata):
+            # No request of this step writes the arena.
             return
         pending = metadata.sparse_offload_write_pending
         if pending == self.layer_idx:
@@ -434,7 +495,11 @@ class DSATrtllmAttention(TrtllmAttention):
         if not self.sparse_params.enable_kv_cache_offload or not do_multi_stream():
             return
         layer_idx = metadata.sparse_offload_next_shared_layer.get(self.layer_idx)
-        if layer_idx is None or metadata.sparse_offload_stream is None:
+        if (
+            layer_idx is None
+            or metadata.sparse_offload_stream is None
+            or metadata.num_seqs <= sparse_arena_seq_offset(metadata)
+        ):
             return
         if (
             metadata.sparse_offload_write_pending is not None
@@ -449,13 +514,36 @@ class DSATrtllmAttention(TrtllmAttention):
             metadata.kv_cache_manager.fetch_sparse_indices(
                 metadata.sparse_offload_state,
                 layer_idx,
-                metadata.shared_topk_indices[: metadata.num_tokens, : metadata.sparse_mla_topk],
-                metadata.req_idx_per_token[: metadata.num_tokens],
-                metadata.kv_lens_cuda[: metadata.num_seqs],
+                metadata.shared_topk_indices[
+                    sparse_arena_token_offset(metadata) : metadata.num_tokens,
+                    : metadata.sparse_mla_topk,
+                ],
+                sparse_arena_request_indices(metadata),
+                sparse_arena_kv_lens(metadata),
             )
             metadata.sparse_offload_fetch_event.record()
         metadata.sparse_offload_write_pending = layer_idx
         metadata.sparse_offload_fetch_pending = layer_idx
+
+    def _prefill_draft_indices(
+        self,
+        metadata: DSAtrtllmAttentionMetadata,
+        positions: torch.Tensor,
+        layer_idx: Optional[int] = None,
+    ) -> torch.Tensor:
+        """Locate tokens in the pages of requests still prefilling during a one-token draft pass."""
+        manager = metadata.kv_cache_manager
+        layer = manager.layer_offsets[self.layer_idx if layer_idx is None else layer_idx]
+        first = metadata.num_ctx_tokens
+        return torch.ops.trtllm.convert_req_index_to_global(
+            metadata.req_idx_per_token[first : first + positions.shape[0]],
+            metadata.block_table,
+            positions,
+            manager.tokens_per_block,
+            positions.shape[1],
+            manager.num_local_layers * manager.tokens_per_block,
+            layer,
+        )
 
     def _prepare_sparse_write_mapping(
         self, metadata: DSAtrtllmAttentionMetadata, layer_idx: Optional[int] = None
@@ -464,26 +552,42 @@ class DSATrtllmAttention(TrtllmAttention):
 
         Each request gets a one-token page per query token, holding the arena row of
         the in-flight unit at that token's position, and each token the page it writes.
+        Covers the step's requests that write the arena. The writer finds a request's
+        pages at its position in the step, so the pages follow those of any requests
+        ahead of it that write the latent's device pages.
         """
         if layer_idx is None:
             layer_idx = self.layer_idx
         state = metadata.sparse_offload_state
         manager = metadata.kv_cache_manager
+        prefill_rows = max(0, metadata.sparse_image_seqs - metadata.num_contexts)
+        if prefill_rows:
+            first = metadata.num_contexts
+            end = first + prefill_rows
+            positions = metadata.kv_lens_cuda[first:end, None] - 1
+            physical = self._prefill_draft_indices(metadata, positions, layer_idx).flatten()
+            metadata.sparse_latent_block_offsets[0, first:end, 0, 0].copy_(physical)
+            metadata.sparse_latent_write_slots[:prefill_rows].copy_(
+                torch.where(physical >= 0, 0, -1)
+            )
+            if end == metadata.num_seqs:
+                return
         write_indices = manager.prepare_sparse_write_indices(state, layer_idx)
         descriptor = state.layers[layer_idx]
         # At the slot: the write resolves coinciding buffers once, as the fetch does.
         data_slot = state.out_slots[layer_idx][descriptor.data_buffer_index]
-        num_tokens = metadata.num_tokens
-        num_seqs = metadata.num_seqs
+        request_indices = sparse_arena_request_indices(metadata)
         sparse_token_write_rows(
             write_indices[:, data_slot, :],
             state.batch_rows,
-            metadata.req_idx_per_token[:num_tokens],
+            request_indices,
             state.active_request_count,
-            metadata.kv_lens_cuda[:num_seqs],
+            sparse_arena_kv_lens(metadata),
             state.history_lengths,
-            metadata.sparse_latent_block_offsets[0, :, 0, :],
-            metadata.sparse_latent_write_slots[:num_tokens],
+            metadata.sparse_latent_block_offsets[0, sparse_arena_seq_offset(metadata) :, 0, :],
+            metadata.sparse_latent_write_slots[
+                prefill_rows : prefill_rows + request_indices.numel()
+            ],
             unit_tokens=descriptor.unit_tokens,
             queries_per_request=state.queries_per_request,
         )

@@ -475,7 +475,7 @@ def is_disagg_enabled(cache_transceiver_config) -> bool:
 # Sparse attention algorithms whose backends serve prefill and decode in one
 # worker with KV cache offload on. The others offload on a disaggregated
 # generation worker only.
-AGGREGATED_SPARSE_OFFLOAD_ALGORITHMS: frozenset[str] = frozenset()
+AGGREGATED_SPARSE_OFFLOAD_ALGORITHMS: frozenset[str] = frozenset({"dsa"})
 
 
 def uses_sparse_kv_offload(

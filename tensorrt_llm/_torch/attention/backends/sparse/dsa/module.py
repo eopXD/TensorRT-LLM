@@ -284,9 +284,12 @@ def forward_dsa_proj(
 
     use_short_mha_for_ctx = should_use_short_mha(self, attn_metadata, position_ids)
 
-    # Skip the indexer when the short MHA path handles all context
-    # tokens and there are no generation tokens.
-    if use_short_mha_for_ctx and attn_metadata.num_generations == 0:
+    # Decode and future prefix hits can still select from a short prefill's indexer keys.
+    if (
+        use_short_mha_for_ctx
+        and attn_metadata.num_generations == 0
+        and not getattr(attn_metadata, "sparse_offload_runs_prefill", False)
+    ):
         return [q, compressed_kv, k_pe, latent_cache]
 
     # DSA "shared" layer: no indexer projection; the backend predictor
@@ -351,11 +354,7 @@ def _forward_dsa_attn(
     if position_ids is not None:
         position_ids = position_ids[..., :num_tokens]
 
-    use_short_mha_for_ctx = num_contexts > 0 and should_use_short_mha(
-        self, attn_metadata, position_ids
-    )
-
-    if not (use_short_mha_for_ctx and num_generations == 0) and self.mqa.indexer is not None:
+    if indexer_intermediates:
         q_fp8, k_fp8, k_scale, weights, q_scale = indexer_intermediates
         # Slice indexer intermediates to actual num_tokens (they were
         # computed on the full padded tensor in Op 1).

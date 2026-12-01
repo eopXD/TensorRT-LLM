@@ -818,7 +818,12 @@ K/V and NVFP4 block scales, in host-backed KVCacheManagerV2 pools.
 Each request reads it through a fixed-size GPU cache in the sparse cell arena,
 whose layout is described in
 [`SPARSE_ATTENTION_DESIGN.md`](../../../cpp/tensorrt_llm/batch_manager/kv_cache_manager_v2/SPARSE_ATTENTION_DESIGN.md).
-Offload serves single-beam generation-only batches on the SM100 family. The
+Aggregated DSA also uses these GPU pages for prefill. Its sparse latent
+block table addresses borrowed GPU pages and its indexer table addresses dense GPU pages.
+The two tables can assign different page numbers to the same prompt block. The worker
+returns prefill pages after backing the prompt, then loans private pages to the decode
+request for its selected rows. Other supported families use the generation-worker layout.
+Offload requires a single beam and an SM100-family GPU. The
 attention metadata carries the per-step state as `sparse_offload_state`
 (`attention/backends/sparse/offload.py`). It is `None` when offload is off.
 
